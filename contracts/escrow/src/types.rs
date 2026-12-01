@@ -2,7 +2,7 @@
 //! Public re-exported from the parent `lib.rs` module.
 
 use soroban_sdk::{
-    contracttype, Address, Map, Symbol, Vec,
+    contracttype, Address, Map, Symbol, Vec, BytesN,
 };
 
 #[contracttype]
@@ -166,6 +166,14 @@ pub struct DisputeEvent {
     pub by: Address,
     pub status: ContractStatus,
     pub bond: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvidenceEvent {
+    pub submitter: Address,
+    pub evidence_hash: BytesN<32>,
+    pub submitted_at: u64,
 }
 
 /// `(1, "resolved", id)` — a dispute was settled.
@@ -379,8 +387,12 @@ pub fn escrow_exists(env: &soroban_sdk::Env, id: u64) -> bool {
         || env.storage().persistent().has(&DataKey::Contract(id))
 }
 
-/// Summarizes an escrow contract into a read-only summary.
-pub fn summarize(c: &EscrowContract) -> EscrowSummary {
+/// Summarizes an escrow contract into a read-only summary. Uses checked
+/// subtraction so a corrupt legacy record (amounts that cannot be subtracted
+/// without overflow) yields `EscrowError::ArithmeticOverflow` instead of
+/// trapping the call. Batch callers should skip such a record; single-id
+/// callers should propagate the error.
+pub fn summarize(c: &EscrowContract) -> Result<EscrowSummary, super::errors::EscrowError> {
     let mut milestones_released = 0u32;
     let mut next_unreleased: Option<u32> = None;
     for (i, m) in c.milestones.iter().enumerate() {
@@ -390,24 +402,31 @@ pub fn summarize(c: &EscrowContract) -> EscrowSummary {
             next_unreleased = Some(i as u32);
         }
     }
-    let held = c.funded_amount - c.released_amount;
+    let held = c
+        .funded_amount
+        .checked_sub(c.released_amount)
+        .ok_or(super::errors::EscrowError::ArithmeticOverflow)?;
+    let remaining_to_fund = c
+        .total_amount
+        .checked_sub(c.funded_amount)
+        .ok_or(super::errors::EscrowError::ArithmeticOverflow)?;
     let next_release_affordable = match next_unreleased {
         Some(index) => c.milestones.get(index).map(|m| held >= m.amount).unwrap_or(false),
         None => false,
     };
-    EscrowSummary {
+    Ok(EscrowSummary {
         id: c.id,
         status: c.status,
         total_amount: c.total_amount,
         funded_amount: c.funded_amount,
         released_amount: c.released_amount,
         held,
-        remaining_to_fund: c.total_amount - c.funded_amount,
+        remaining_to_fund,
         milestones_total: c.milestones.len(),
         milestones_released,
         next_unreleased,
         next_release_affordable,
-    }
+    })
 }
 
 /// Writes the newest envelope variant under `ContractV` (TTL bumped on the new
@@ -568,6 +587,16 @@ pub enum DataKey {
     MilestoneDispute(u64, u32),
     // New: claimable payout fallback
     Claimable(Address, Address),
+    ChangeOrder(u64),
+    DisputeOpenedAt(u64),
+    Delivery(u64, u32),
+    MilestoneDue(u64),
+    MilestonePaid(u64, u32),
+    MilestoneReclaimed(u64, u32),
+    Receipt(u64),
+    Resigned(u64),
+    Submitted(u64, u32),
+    Evidence(u64),
 }
 
 /// Extends a persistent entry's TTL if it exists, and bumps the instance.
@@ -599,6 +628,7 @@ pub fn extend_escrow_ttl(env: &soroban_sdk::Env, id: u64) -> Result<(), super::e
         DataKey::EscrowFee(id),
         DataKey::Bonus(id),
         DataKey::Votes(id),
+        DataKey::Evidence(id),
         DataKey::ChangeOrder(id),
         DataKey::Resigned(id),
         DataKey::Rating(id),
@@ -696,3 +726,194 @@ pub enum DataKey {
     // New: claimable payout fallback
     Claimable(Address, Address),
 }
+
+// ========== NEW TYPED EVENTS (Issue #1789) ==========
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementProposedEvent {
+    pub proposer: Address,
+    pub freelancer_amount: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementAcceptedEvent {
+    pub to_freelancer: i128,
+    pub to_client: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementWithdrawnEvent {
+    pub proposer: Address,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AmendmentProposedEvent {
+    pub proposer: Address,
+    pub nonce: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AmendmentAcceptedEvent {
+    pub old_total: i128,
+    pub new_total: i128,
+    pub refunded: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChangeOrderProposedEvent {
+    pub added_count: u32,
+    pub added_total: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChangeOrderAcceptedEvent {
+    pub added_count: u32,
+    pub added_total: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChangeOrderRejectedEvent {}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResignEvent {
+    pub refund: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExpiredEvent {
+    pub refund: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyWithdrawEvent {
+    pub to_client: i128,
+    pub to_freelancer: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamWithdrawEvent {
+    pub amount: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamStoppedEvent {
+    pub to_freelancer: i128,
+    pub to_client: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompactEvent {
+    pub id: u64,
+    }
+
+// ---------- Typed admin/governance events ----------
+
+/// `(1, "fee_sched", id)` – admin schedules a protocol fee change.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeSchedEvent {
+    pub fee_bps: u32,
+    pub treasury: Address,
+    pub eta: u64,
+}
+
+/// `(1, "fee_cncl", id)` – admin cancels a scheduled fee change.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeCnclEvent {
+    pub fee_bps: u32,
+    pub treasury: Address,
+}
+
+/// `(1, "paused", id)` – pause state change.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseEvent {
+    pub paused: bool,
+}
+
+/// `(1, "role_set", id)` – admin changes a role.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleSetEvent {
+    pub role: u32,
+    pub address: Address,
+}
+
+/// `(1, "panel", id)` – panel configuration event.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PanelEvent {
+    pub threshold: i128,
+    pub members: Vec<Address>,
+}
+
+/// `(1, "upg_sched", id)` – admin schedules a wasm upgrade.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeSchedEvent {
+    pub wasm_hash: BytesN<32>,
+    pub eta: u64,
+}
+
+/// `(1, "upg_cncl", id)` – admin cancels a scheduled upgrade.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeCnclEvent {
+    pub wasm_hash: BytesN<32>,
+}
+
+/// `(1, "upgraded", id)` – upgrade executed.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradedEvent {
+    pub wasm_hash: BytesN<32>,
+}
+
+/// `(1, "sweep", id)` – admin sweeps contract balance.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SweepEvent {
+    pub to: Address,
+    pub amount: i128,
+}
+
+/// Generic admin property change.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminPropEvent {
+    pub admin: Address,
+    pub prop: u32,
+}
+
+/// Admin access change.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminAccEvent {
+    pub admin: Address,
+    pub access: bool,
+}
+
+/// Admin cancel event (legacy).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminCnclEvent {
+    pub admin: Address,
+    pub reason: Symbol,
+}
+
+// ------------------------------------------------------

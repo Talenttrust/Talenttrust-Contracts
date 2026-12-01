@@ -319,10 +319,10 @@ pub fn upgrade_to_latest(s: StoredEscrow) -> EscrowContract {
 /// An in-flight upgrade request placed by the admin.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PendingUpgrade {
-    /// The WASM hash that will be installed.
-    pub wasm_hash: BytesN<32>,
-    /// The earliest ledger timestamp at which `execute_upgrade` may succeed.
+pub struct PendingFeeChange {
+    pub fee_bps: u32,
+    pub treasury: Address,
+    /// The earliest ledger timestamp at which `execute_fee_change` may succeed.
     pub eta: u64,
 }
 
@@ -342,68 +342,29 @@ pub const EVENT_SCHEMA_V: u32 = 1;
 /// `(1, "created", id)` — a new escrow was created.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CreatedEvent {
-    pub client: Address,
-    pub freelancer: Address,
-    pub token: Address,
-    pub total: i128,
-    pub milestone_count: u32,
+pub struct SubmitEvent {
+    pub index: u32,
+    pub submitted_at: u64,
 }
 
-/// `(1, "deposit", id)` — tokens were deposited into an escrow.
+/// `(1, "claim", id)` — the freelancer claimed a submitted milestone after the review window.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DepositEvent {
-    pub from: Address,
-    pub amount: i128,
-    pub funded_amount: i128,
-    pub status: ContractStatus,
-}
-
-/// `(1, "release", id)` — a milestone was paid out.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReleaseEvent {
+pub struct ClaimEvent {
     pub index: u32,
     pub amount: i128,
-    pub to: Address,
-    pub released_amount: i128,
-    pub status: ContractStatus,
-    /// Protocol fee deducted from `amount` (sent to the treasury).
-    pub fee: i128,
 }
 
-/// `(1, "dispute", id)` — a party opened a dispute.
+/// `(1, "rel_part", id)` — the client released a partial amount of a milestone.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DisputeEvent {
-    pub by: Address,
-    pub status: ContractStatus,
-    pub bond: i128,
+pub struct PartialReleaseEvent {
+    pub index: u32,
+    pub amount: i128,
+    pub remaining: i128,
 }
 
-/// `(1, "resolved", id)` — a dispute was settled.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ResolvedEvent {
-    pub to_freelancer: i128,
-    pub to_client: i128,
-    pub status: ContractStatus,
-    pub bond_recipient: Option<Address>,
-    pub bond: i128,
-}
-
-/// `(1, "cancel", id)` — the client cancelled; `refund` went back to the
-/// funders (the client, or pro-rata to sponsors, see `get_funders`).
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CancelEvent {
-    pub refund: i128,
-    pub to: Address,
-    pub status: ContractStatus,
-}
-
-/// `(1, "rep", id)` — the client rated the freelancer.
+/// `(1, "rel_batch", id)` — the client released multiple milestones in one batch.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReputationEvent {
@@ -496,52 +457,23 @@ pub struct Stream {
     pub stopped_at: Option<u64>,
 }
 
-/// A pending mutual amendment of milestone amounts.
+/// `(1, "deliver", id)` — the freelancer recorded a delivery hash for a milestone.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Amendment {
-    pub proposer: Address,
-    pub new_amounts: Vec<i128>,
-    pub nonce: u32,
+pub struct DeliverEvent {
+    pub index: u32,
+    pub delivery_hash: BytesN<32>,
 }
 
-/// Minimum stream duration: 1 hour.
-pub const MIN_STREAM_SECS: u64 = 3_600;
-
-/// Delegated operational roles. The admin implicitly holds every role.
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Role {
-    Pauser,
-    Resolver,
-}
-
-/// Admin-managed arbiter panel that settles high-value disputes by M-of-N vote.
+/// `(1, "bonus", id)` — the client paid a direct bonus/tip to the freelancer.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Panel {
-    pub members: Vec<Address>,
-    pub threshold: u32,
+pub struct BonusEvent {
+    pub amount: i128,
+    pub cumulative: i128,
 }
 
-/// Value-weighted reputation: each rating is weighted by the escrow's released amount.
-#[contracttype]
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WeightedReputation {
-    pub weighted_rating_sum: i128,
-    pub weight_total: i128,
-    pub rated_contracts: u32,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Outcomes {
-    pub disputes_opened: u32,
-    pub disputes_won: u32,
-    pub disputes_lost: u32,
-    pub cancellations: u32,
-}
-
+/// `(1, "terms", id)` — the client committed the job terms hash.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RatingRecord {
@@ -745,10 +677,9 @@ fn require_not_frozen(env: &Env, id: u64) -> Result<(), EscrowError> {
 fn load(env: &Env, id: u64) -> Result<EscrowContract, EscrowError> {
     if let Some(stored) = env
         .storage()
-        .persistent()
-        .get::<_, StoredEscrow>(&DataKey::ContractV(id))
+        .get::<_, EscrowContract>(&DataKey::Contract(id))
     {
-        return Ok(upgrade_to_latest(stored));
+        return Ok(legacy);
     }
     if let Some(legacy) = env
         .storage()
@@ -1685,6 +1616,8 @@ fn settle(
         );
     }
 
+/// Optional due date (ledger timestamp) agreed for a milestone.
+fn milestone_due(env: &Env, id: u64, index: u32) -> Option<u64> {
     env.storage()
         .persistent()
         .remove(&DataKey::DisputeOpenedAt(c.id));
@@ -1693,116 +1626,73 @@ fn settle(
     Ok(())
 }
 
-/// Shared deposit logic: auth the funder, validate status/amount/overfunding,
-/// transfer tokens, track the funder's contribution, update the liability
-/// ledger, save, and emit `("deposit", id) -> (funder, amount)`.
-fn apply_deposit(
-    env: &Env,
-    c: &mut EscrowContract,
-    funder: &Address,
-    amount: i128,
-) -> Result<(), EscrowError> {
-    funder.require_auth();
-    if c.status != ContractStatus::Created {
-        return Err(EscrowError::InvalidStatus);
-    }
-    // Escrows created before funding deadlines existed have no `FundBy` entry.
-    if let Some(fund_by) = env
-        .storage()
-        .persistent()
-        .get::<_, u64>(&DataKey::FundBy(c.id))
-    {
-        if env.ledger().timestamp() > fund_by {
-            return Err(EscrowError::FundingExpired);
-        }
-    }
-    if amount <= 0 {
-        return Err(EscrowError::InvalidAmount);
-    }
-    let new_funded = c
-        .funded_amount
-        .checked_add(amount)
-        .ok_or(EscrowError::InvalidAmount)?;
-    if new_funded > c.total_amount {
-        return Err(EscrowError::OverFunded);
-    }
-    let key = DataKey::Funders(c.id);
-    let mut funders: Map<Address, i128> = env
-        .storage()
-        .persistent()
-        .get(&key)
-        .unwrap_or_else(|| Map::new(env));
-    let prev = funders.get(funder.clone());
-    if prev.is_none() && funders.len() >= MAX_FUNDERS {
-        return Err(EscrowError::TooManyFunders);
-    }
-    let contribution = prev
-        .unwrap_or(0)
-        .checked_add(amount)
-        .ok_or(EscrowError::ArithmeticOverflow)?;
-    funders.set(funder.clone(), contribution);
-    transfer_checked(env, &c.token, funder, &env.current_contract_address(), amount)?;
-    env.storage().persistent().set(&key, &funders);
+fn mark_reclaimed(env: &Env, id: u64, index: u32) {
+    let key = DataKey::MilestoneReclaimed(id, index);
+    env.storage().persistent().set(&key, &true);
     env.storage()
         .persistent()
         .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
-    c.funded_amount = new_funded;
-    if c.funded_amount == c.total_amount {
-        transition(c, ContractStatus::Funded)?;
-    }
-    // A deposit changes the held balance: drop any outstanding settlement proposal.
-    clear_settlement(env, c.id);
-    add_liability(env, &c.token, amount)?;
-    #[cfg(any(test, debug_assertions))]
-    assert_solvent(env, &c.token);
-    save(env, c);
-    events::deposit(env, c, funder, amount);
+}
+
+    if env
+        .storage()
+        .instance()
+        .get::<_, bool>(&DataKey::AllowlistEnabled)
+        .unwrap_or(false)
+        && !env
+            .storage()
+            .persistent()
+/// Records the ledger sequence at which an escrow entered a terminal status and
+/// releases the client's open-escrow slot. Every terminal transition calls this
+/// exactly once, so the per-client open counter can never double-decrement or
+/// underflow (the decrement is clamped at zero).
+fn record_closed_at(env: &Env, c: &EscrowContract) {
+    let key = DataKey::ClosedAt(c.id);
+    drop_open_escrows(env, &c.client);
+}
+
+/// Configured per-client concurrent open-escrow cap; `0` means unlimited (the
+/// default, so existing behaviour is unchanged until an admin sets a cap).
+fn max_open_escrows(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MaxOpenEscrows)
+        .unwrap_or(0)
+}
+
+/// Number of currently open (non-terminal) escrows created by `client`.
+fn open_escrows(env: &Env, client: &Address) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::OpenCount(client.clone()))
+        .unwrap_or(0)
+}
+
+fn write_open_escrows(env: &Env, client: &Address, count: u32) {
+    let key = DataKey::OpenCount(client.clone());
+    env.storage().persistent().set(&key, &count);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+}
+
+/// Increments the client's open-escrow counter after a successful creation (or
+/// a change-order reopen).
+fn bump_open_escrows(env: &Env, client: &Address) -> Result<(), EscrowError> {
+    let count = open_escrows(env, client)
+        .checked_add(1)
+        .ok_or(EscrowError::ArithmeticOverflow)?;
+    write_open_escrows(env, client, count);
     Ok(())
 }
 
-/// Distributes `refund` pro-rata to funders by contribution. The rounding
-/// remainder goes to the largest funder so the sum distributed equals `refund`
-/// exactly (no dust is lost). Escrows without a funder record (funded before
-/// sponsor tracking existed) refund the client, as before.
-fn refund_funders(env: &Env, c: &EscrowContract, refund: i128) -> Result<(), EscrowError> {
-    if refund <= 0 {
-        return Ok(());
+/// Decrements the client's open-escrow counter on a terminal transition. Never
+/// underflows: at zero it leaves the counter untouched.
+fn drop_open_escrows(env: &Env, client: &Address) {
+    let count = open_escrows(env, client);
+    if count > 0 {
+        write_open_escrows(env, client, count - 1);
     }
-    let this = env.current_contract_address();
-    let funders: Map<Address, i128> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Funders(c.id))
-        .unwrap_or_else(|| Map::new(env));
-    let total_funded = c.funded_amount;
-    if funders.is_empty() || total_funded <= 0 {
-        transfer_checked(env, &c.token, &this, &c.client, refund)?;
-        return Ok(());
-    }
-    let mut remaining = refund;
-    let mut largest: Option<Address> = None;
-    let mut largest_amt: i128 = -1;
-    for (funder, contribution) in funders.iter() {
-        let share = contribution
-            .checked_mul(refund)
-            .ok_or(EscrowError::ArithmeticOverflow)?
-            / total_funded;
-        if share > 0 {
-            transfer_checked(env, &c.token, &this, &funder, share)?;
-            remaining = remaining
-                .checked_sub(share)
-                .ok_or(EscrowError::ArithmeticOverflow)?;
-        }
-        if contribution > largest_amt {
-            largest_amt = contribution;
-            largest = Some(funder);
-        }
-    }
-    if remaining > 0 {
-        let to = largest.unwrap_or_else(|| c.client.clone());
-        transfer_checked(env, &c.token, &this, &to, remaining)?;
-    }
-    Ok(())
 }
 
 fn refund_funders_shrink(
@@ -1810,6 +1700,7 @@ fn refund_funders_shrink(
     c: &EscrowContract,
     refund: i128,
 ) -> Result<(), EscrowError> {
+    record_closed_at(env, &c);
     if refund <= 0 {
         return Ok(());
     }
@@ -2394,6 +2285,8 @@ impl Escrow {
     /// Admin adds or removes `token` from the settlement-token allowlist.
     pub fn set_token_allowed(
         env: Env,
+        client: Address,
+        freelancer: Address,
         token: Address,
         allowed: bool,
     ) -> Result<(), EscrowError> {
@@ -2737,10 +2630,7 @@ impl Escrow {
         if !matches!(c.status, ContractStatus::Funded | ContractStatus::Cancelled) {
             return Err(EscrowError::InvalidStatus);
         }
-        let mut m = c
-            .milestones
-            .get(index)
-            .ok_or(EscrowError::MilestoneNotFound)?;
+        let mut m = c.milestones.get(index).ok_or(EscrowError::MilestoneNotFound)?;
         if m.released || is_reclaimed(&env, id, index) {
             return Err(EscrowError::MilestoneAlreadyReleased);
         }
@@ -2827,10 +2717,7 @@ impl Escrow {
         if !matches!(c.status, ContractStatus::Created | ContractStatus::Funded) {
             return Err(EscrowError::InvalidStatus);
         }
-        let mut m = c
-            .milestones
-            .get(index)
-            .ok_or(EscrowError::MilestoneNotFound)?;
+        let mut m = c.milestones.get(index).ok_or(EscrowError::MilestoneNotFound)?;
         if m.released || is_reclaimed(&env, id, index) {
             return Err(EscrowError::MilestoneAlreadyReleased);
         }
@@ -2979,10 +2866,7 @@ impl Escrow {
                     return Err(EscrowError::DuplicateIndex);
                 }
             }
-            let m = c
-                .milestones
-                .get(index)
-                .ok_or(EscrowError::MilestoneNotFound)?;
+            let m = c.milestones.get(index).ok_or(EscrowError::MilestoneNotFound)?;
             if m.released || is_reclaimed(&env, id, index) {
                 return Err(EscrowError::MilestoneAlreadyReleased);
             }
@@ -3144,6 +3028,12 @@ impl Escrow {
         if !matches!(c.status, ContractStatus::Created | ContractStatus::Funded) {
             return Err(EscrowError::InvalidStatus);
         }
+        // Reject disputes on escrows that have no held funds — there is nothing
+        // to resolve and a dispute would block expire_unfunded / cancel_contract.
+        let held = c.funded_amount.saturating_sub(c.released_amount);
+        if held <= 0 {
+            return Err(EscrowError::InsufficientFunds);
+        }
         // The opener posts a refundable bond before the status changes.
         let bond = dispute_bond(c.total_amount);
         transfer_checked(&env, &c.token, &caller, &env.current_contract_address(), bond)?;
@@ -3189,6 +3079,54 @@ impl Escrow {
         Ok(())
     }
 
+    /// Submit an evidence hash for a disputed escrow. Frozen escrows reject
+    /// submissions, and each party may submit at most `MAX_EVIDENCE_PER_PARTY`.
+    pub fn try_submit_evidence(
+        env: Env,
+        id: u64,
+        caller: Address,
+        evidence_hash: BytesN<32>,
+    ) -> Result<(), EscrowError> {
+        require_not_paused(&env, PAUSE_DISPUTE)?;
+        let c = load(&env, id)?;
+        require_not_frozen(&env, id)?;
+        caller.require_auth();
+        if caller != c.client && caller != c.freelancer {
+            return Err(EscrowError::Unauthorized);
+        }
+        if c.status != ContractStatus::Disputed {
+            return Err(EscrowError::InvalidStatus);
+        }
+
+        let key = types::DataKey::Evidence(id);
+        let mut evidence: Vec<(Address, BytesN<32>, u64)> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut party_count = 0;
+        for (submitter, _, _) in evidence.iter() {
+            if submitter == caller {
+                party_count += 1;
+            }
+        }
+        if party_count >= MAX_EVIDENCE_PER_PARTY {
+            return Err(EscrowError::InvalidAmount);
+        }
+
+        let submitted_at = env.ledger().timestamp();
+        evidence.push_back((caller.clone(), evidence_hash.clone(), submitted_at));
+        env.storage().persistent().set(&key, &evidence);
+        env.storage().persistent().extend_ttl(
+            &key,
+            constants::PERSISTENT_TTL_THRESHOLD,
+            constants::PERSISTENT_TTL_EXTEND,
+        );
+        bump_instance(&env);
+        events::evidence(&env, id, &caller, &evidence_hash, submitted_at);
+        Ok(())
+    }
+
     /// Resolves a dispute (caller must be the admin or hold the `Resolver` role and
     /// must not be a party to the escrow), paying `freelancer_bps` (0..=10000) of the escrowed
     /// balance to the freelancer and refunding the rest to the client. The
@@ -3226,7 +3164,11 @@ impl Escrow {
         if freelancer_bps as i128 > BPS_DENOMINATOR {
             return Err(EscrowError::InvalidSplit);
         }
-        settle(&env, c, freelancer_bps, Some(bond_to_opener), true)
+        settle(&env, c, freelancer_bps, Some(bond_to_opener), true)?;
+        env.storage()
+            .persistent()
+            .remove(&types::DataKey::Evidence(id));
+        Ok(())
     }
 
     /// Permissionless escape hatch for a `Disputed` escrow nobody resolves.
@@ -3521,26 +3463,19 @@ impl Escrow {
     /// until the milestone is released. Emits `(1, "deliver", id) -> DeliverEvent { index, delivery_hash }`.
     pub fn deliver(
         env: Env,
+        member: Address,
         id: u64,
-        index: u32,
-        delivery_hash: BytesN<32>,
+        freelancer_bps: u32,
     ) -> Result<(), EscrowError> {
-        require_not_paused(&env, PAUSE_RELEASE)?;
+        member.require_auth();
+        bump_instance(&env);
         let c = load(&env, id)?;
-        require_not_frozen(&env, id)?;
-        c.freelancer.require_auth();
-        if !matches!(
-            c.status,
-            ContractStatus::Created | ContractStatus::Funded | ContractStatus::Disputed
-        ) {
+        if c.status != ContractStatus::Disputed {
             return Err(EscrowError::InvalidStatus);
         }
-        let m = c
-            .milestones
-            .get(index)
-            .ok_or(EscrowError::MilestoneNotFound)?;
         if m.released || is_reclaimed(&env, id, index) {
-            return Err(EscrowError::MilestoneAlreadyReleased);
+        if member == c.client || member == c.freelancer {
+            return Err(EscrowError::Unauthorized);
         }
         let key = DataKey::Delivery(id, index);
         env.storage().persistent().set(&key, &delivery_hash);
@@ -3629,6 +3564,7 @@ impl Escrow {
         if env.ledger().timestamp() <= due {
             return Err(EscrowError::NotExpired);
         }
+        record_closed_at(&env, &c);
 
         let unpaid = m
             .amount
@@ -3689,46 +3625,60 @@ impl Escrow {
         Ok(())
     }
 
-    /// Anyone may expire an escrow that is still `Created` (not fully funded,
-    /// nothing released) after its funding deadline. Any partial deposit is
-    /// refunded to its funders (the client unless sponsors contributed) and the
-    /// escrow is `Cancelled`. Emits `("expired", id) -> refund`.
-    pub fn expire_unfunded(env: Env, id: u64) -> Result<(), EscrowError> {
-        require_not_paused(&env, PAUSE_CANCEL)?;
-        let mut c = load(&env, id)?;
-        require_not_frozen(&env, id)?;
-        if c.status != ContractStatus::Created || c.released_amount != 0 {
-            return Err(EscrowError::InvalidStatus);
+        if freelancer_bps as i128 > BPS_DENOMINATOR {
+            return Err(EscrowError::InvalidSplit);
         }
-        let fund_by: u64 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::FundBy(id))
-            .ok_or(EscrowError::NotExpired)?;
-        if env.ledger().timestamp() <= fund_by {
-            return Err(EscrowError::NotExpired);
+        let panel: Panel = env.storage().instance().get(&types::DataKey::Panel).ok_or(EscrowError::Unauthorized)?;
+        if !panel.members.contains(&member) {
+            return Err(EscrowError::Unauthorized);
         }
-        let refund = c.funded_amount;
-        refund_funders(&env, &c, refund)?;
-        c.refunded_amount = refund;
-        c.funded_amount = 0;
-        transition(&mut c, ContractStatus::Cancelled)?;
-        record_closed_at(&env, id);
-        sub_liability(&env, &c.token, refund)?;
-        #[cfg(any(test, debug_assertions))]
-        assert_solvent(&env, &c.token);
-        save(&env, &c);
-        env.events().publish((symbol_short!("expired"), id), refund);
+        let key = types::DataKey::Votes(id);
+        let mut votes: Map<Address, u32> = env.storage().persistent().get(&key).unwrap_or_else(|| Map::new(env));
+        votes.set(member.clone(), freelancer_bps);
+        env.events().publish((symbol_short!("voted"), id), (member.clone(), freelancer_bps));
+        env.storage().persistent().set(&key, &votes);
+        env.storage().persistent().extend_ttl(&key, constants::PERSISTENT_TTL_THRESHOLD, constants::PERSISTENT_TTL_EXTEND);
+        // Only votes from members currently on the panel are tallied
+        let mut counted: Vec<(Address, u32)> = Vec::new(env);
+        for v in votes.iter() {
+            if panel.members.contains(&v.0) {
+                counted.push_back((v.0, v.1));
+            }
+        }
+        let mut winning_bps: u32 = 0;
+        let mut winning_votes: u32 = 0;
+        for (_, bps) in counted.iter() {
+            let mut n: u32 = 0;
+            for (_, other) in counted.iter() {
+                if other == bps {
+                    n += 1;
+                }
+            }
+            if n > winning_votes {
+                winning_votes = n;
+                winning_bps = bps;
+            }
+        }
+        if winning_votes >= panel.threshold {
+            env.storage().persistent().remove(&key);
+            settle(&env, c, winning_bps, None)?;
+            env.storage()
+                .persistent()
+                .remove(&types::DataKey::Evidence(id));
+            for (voter, bps) in counted.iter() {
+                env.events().publish((symbol_short!("vote"), id), (voter, bps));
+            }
+        }
         Ok(())
     }
 
-    /// Funding deadline (ledger timestamp) of an escrow; `0` if none is recorded.
-    pub fn get_fund_by(env: Env, id: u64) -> u64 {
-        env.storage()
-            .persistent()
-            .get(&DataKey::FundBy(id))
-            .unwrap_or(0)
-    }
+    // ──────────────────────────────────────────────────────────────────────────
+    // Settlement
+    // ──────────────────────────────────────────────────────────────────────────
+    /// (`InvalidStatus`). Emits `(1, "terms", id) -> TermsEvent { terms_hash }`.
+        events::terms(&env, id, terms_hash);
+    /// until the milestone is released. Emits `(1, "deliver", id) -> DeliverEvent { index, delivery_hash }`.
+        events::deliver(&env, id, index, delivery_hash);
 
     /// A party proposes a mutual settlement of the held balance: `freelancer_amount`
     /// to the freelancer and the rest to the client (`0 <= freelancer_amount <=
@@ -3830,6 +3780,7 @@ impl Escrow {
         }
         let to_freelancer = freelancer_amount;
         let to_client = held - to_freelancer;
+        let was_disputed = c.status == ContractStatus::Disputed;
         env.storage().persistent().remove(&key);
         env.storage()
             .persistent()
@@ -3845,7 +3796,7 @@ impl Escrow {
         // Dedicated mutual-settlement edge (outside the admin-driven lifecycle
         // machine): Created / Funded / Disputed -> Resolved, by both parties.
         c.status = ContractStatus::Resolved;
-        record_closed_at(&env, id);
+        record_closed_at(&env, &c);
         sub_liability(&env, &c.token, held)?;
         let bond_key = DataKey::DisputeBond(id);
         if let Some((opener, bond)) = env
@@ -3879,6 +3830,9 @@ impl Escrow {
             .ok_or(EscrowError::SettlementMismatch)?;
         if proposal.proposer != proposer {
             return Err(EscrowError::Unauthorized);
+    /// Pending settlement proposal, if any. Still returns the stored record
+    /// after expiry; a proposal is expired (and `accept_settlement` rejects it)
+    /// once `now > created_at + SETTLEMENT_VALID_SECS`.
         }
         env.storage().persistent().remove(&key);
         env.events().publish((symbol_short!("settle_w"), id), proposer);
@@ -4101,7 +4055,7 @@ impl Escrow {
         if c.released_amount < MIN_REPUTATION_VALUE {
             return Err(EscrowError::BelowReputationThreshold);
         }
-        let rep_key = DataKey::ClientReputation(c.client.clone());
+        let rep_key = types::DataKey::ClientReputation(c.client.clone());
         let mut rep: Reputation = env.storage().persistent().get(&rep_key).unwrap_or_default();
         rep.completed_contracts = rep
             .completed_contracts
@@ -4201,33 +4155,24 @@ impl Escrow {
         load(&env, id)
     }
 
-    /// Eagerly migrates legacy `DataKey::Contract(id)` entries to the versioned
-    /// `ContractV` key. Permissionless; at most `MAX_MIGRATE_BATCH` (50) ids per
-    /// call (`InvalidAmount` otherwise); already-migrated and unknown ids are
-    /// skipped. Returns how many entries were migrated by this call.
-    pub fn migrate_escrows(env: Env, ids: Vec<u64>) -> Result<u32, EscrowError> {
-        if ids.len() > MAX_MIGRATE_BATCH {
-            return Err(EscrowError::InvalidAmount);
+    /// Compact a closed escrow into its receipt and reclaim escrow-scoped storage.
+    ///
+    /// Rating data, resignation state, client-rating state, and the receipt are
+    /// retained because their read paths remain available after compaction.
+    pub fn try_compact_escrow(env: Env, id: u64) -> Result<(), EscrowError> {
+        if is_compacted(&env, id) {
+            return Err(EscrowError::NotCompactable);
         }
-        bump_instance(&env);
-        let mut migrated: u32 = 0;
-        for id in ids.iter() {
-            if env.storage().persistent().has(&DataKey::ContractV(id)) {
-                continue;
-            }
-            let legacy: Option<EscrowContract> =
-                env.storage().persistent().get(&DataKey::Contract(id));
-            if let Some(c) = legacy {
-                save(&env, &c);
-                migrated += 1;
-            }
+        let c = load(&env, id)?;
+        if c.milestones.len() > MAX_MILESTONES {
+            return Err(EscrowError::InvalidMilestones);
         }
-        if migrated > 0 {
-            env.events()
-                .publish((symbol_short!("migrated"),), migrated);
+        if !matches!(
+            c.status,
+            ContractStatus::Completed | ContractStatus::Resolved | ContractStatus::Cancelled
+        ) {
+            return Err(EscrowError::NotCompactable);
         }
-        Ok(migrated)
-    }
 
     /// Permissionless keep-alive: extends the escrow entry (versioned or legacy
     /// key, or its receipt once compacted) and every per-escrow side entry that
@@ -4253,24 +4198,14 @@ impl Escrow {
                 extended += 1;
             }
         }
+
         bump_instance(&env);
         Ok(extended)
     }
 
-    /// Permissionless keep-alive for an address's reputation entries
-    /// (freelancer, weighted, client and outcome records, bonus totals).
-    pub fn extend_reputation_ttl(env: Env, freelancer: Address) {
-        let keys = [
-            DataKey::Reputation(freelancer.clone()),
-            DataKey::WeightedRep(freelancer.clone()),
-            DataKey::ClientReputation(freelancer.clone()),
-            DataKey::Outcomes(freelancer.clone()),
-            DataKey::BonusTotal(freelancer),
-        ];
-        for key in keys.iter() {
-            extend_if_present(&env, key);
-        }
-        bump_instance(&env);
+    /// Returns the compact receipt for an escrow if it has been compacted.
+    pub fn try_get_receipt(env: Env, id: u64) -> Option<EscrowReceipt> {
+        env.storage().persistent().get(&types::DataKey::Receipt(id))
     }
 
     /// Returns the number of escrows created by `client`.
@@ -4768,6 +4703,9 @@ impl Escrow {
     /// Event: `("upg_sched",) → (wasm_hash, eta)`
     pub fn schedule_upgrade(env: Env, wasm_hash: BytesN<32>) -> Result<(), EscrowError> {
         require_admin(&env)?;
+        if wasm_hash == BytesN::from_array(&env, &[0u8; 32]) {
+            return Err(EscrowError::InvalidMetadata);
+        }
         let now = env.ledger().timestamp();
         let eta = now
             .checked_add(UPGRADE_DELAY_SECS)
@@ -5058,6 +4996,65 @@ mod events {
                 total_rating: rep.total_rating,
                 weight,
             },
+        );
+    }
+
+    pub fn submit(env: &Env, id: u64, index: u32, submitted_at: u64) {
+        env.events().publish(
+            escrow_topic(symbol_short!("submit"), id),
+            SubmitEvent {
+                index,
+                submitted_at,
+            },
+        );
+    }
+
+    pub fn claim(env: &Env, id: u64, index: u32, amount: i128) {
+        env.events().publish(
+            escrow_topic(symbol_short!("claim"), id),
+            ClaimEvent { index, amount },
+        );
+    }
+
+    pub fn partial_release(env: &Env, id: u64, index: u32, amount: i128, remaining: i128) {
+        env.events().publish(
+            escrow_topic(symbol_short!("rel_part"), id),
+            PartialReleaseEvent {
+                index,
+                amount,
+                remaining,
+            },
+        );
+    }
+
+    pub fn batch_release(env: &Env, id: u64, count: u32, total: i128) {
+        env.events().publish(
+            escrow_topic(symbol_short!("rel_batch"), id),
+            BatchReleaseEvent { count, total },
+        );
+    }
+
+    pub fn deliver(env: &Env, id: u64, index: u32, delivery_hash: BytesN<32>) {
+        env.events().publish(
+            escrow_topic(symbol_short!("deliver"), id),
+            DeliverEvent {
+                index,
+                delivery_hash,
+            },
+        );
+    }
+
+    pub fn bonus(env: &Env, id: u64, amount: i128, cumulative: i128) {
+        env.events().publish(
+            escrow_topic(symbol_short!("bonus"), id),
+            BonusEvent { amount, cumulative },
+        );
+    }
+
+    pub fn terms(env: &Env, id: u64, terms_hash: BytesN<32>) {
+        env.events().publish(
+            escrow_topic(symbol_short!("terms"), id),
+            TermsEvent { terms_hash },
         );
     }
 
