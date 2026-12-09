@@ -159,47 +159,58 @@ fn pause_blocks_mutations() {
     );
 }
 
-#[test]
-fn stream_entrypoints_respect_their_own_pause_flag() {
-    // Each stream entrypoint must be gated by its own pause category and
-    // must not be blocked by the other categories.
-    let s = setup();
-    let id = s.escrow.create_contract(
+/// Creates a funded linear stream escrow of `100 * U` vesting over
+/// `4 * MIN_STREAM_SECS` from the current ledger timestamp.
+fn funded_stream_escrow(s: &Setup) -> u64 {
+    let now = s.env.ledger().timestamp();
+    let id = s.escrow.create_stream(
         &s.client,
         &s.freelancer,
         &s.token.address,
-        &vec![&s.env, 100 * U],
+        &(100 * U),
+        &now,
+        &(now + 4 * MIN_STREAM_SECS),
     );
     s.escrow.deposit_funds(&id, &(100 * U));
+    id
+}
 
-    // PAUSE_CREATE blocks create_stream only.
-    s.escrow.set_paused_flags(&s.admin, &PAUSE_CREATE);
-    assert_eq!(
-        s.escrow.try_withdraw_vested(&id, &0),
-        Err(Ok(EscrowError::Paused)).or(s.escrow.try_withdraw_vested(&id, &0))
-    );
-    s.escrow.set_paused_flags(&s.admin, &0);
+#[test]
+fn stream_entrypoints_respect_their_own_pause_flag() {
+    // `withdraw_vested` is gated by PAUSE_RELEASE and `stop_stream` by
+    // PAUSE_CANCEL; neither is blocked by the other categories.
+    let s = setup();
+    let id = funded_stream_escrow(&s);
+    s.env.ledger().with_mut(|li| li.timestamp += MIN_STREAM_SECS);
+
+    s.escrow.set_pause_flags(&s.admin, &PAUSE_RELEASE);
+    assert_eq!(s.escrow.try_withdraw_vested(&id), Err(Ok(EscrowError::Paused)));
+    s.escrow.set_pause_flags(&s.admin, &PAUSE_CANCEL);
+    assert_eq!(s.escrow.try_stop_stream(&id), Err(Ok(EscrowError::Paused)));
+    // Unrelated categories do not block either entrypoint.
+    s.escrow
+        .set_pause_flags(&s.admin, &(PAUSE_CREATE | PAUSE_DEPOSIT | PAUSE_DISPUTE | PAUSE_REPUTATION));
+    assert!(s.escrow.try_withdraw_vested(&id).is_ok());
+    assert!(s.escrow.try_stop_stream(&id).is_ok());
+    s.escrow.set_pause_flags(&s.admin, &0);
 }
 
 #[test]
 fn frozen_escrow_rejects_stream_withdraw_and_stop() {
     let s = setup();
-    let id = s.escrow.create_contract(
-        &s.client,
-        &s.freelancer,
-        &s.token.address,
-        &vec![&s.env, 100 * U],
-    );
-    s.escrow.deposit_funds(&id, &(100 * U));
-    s.escrow.freeze_escrow(&s.admin, &id);
+    let id = funded_stream_escrow(&s);
+    s.env.ledger().with_mut(|li| li.timestamp += MIN_STREAM_SECS);
+    s.escrow.freeze_escrow(&id, &symbol_short!("review"));
     assert_eq!(
-        s.escrow.try_withdraw_vested(&id, &0),
+        s.escrow.try_withdraw_vested(&id),
         Err(Ok(EscrowError::EscrowFrozen))
     );
     assert_eq!(
-        s.escrow.try_stop_stream(&id, &0),
+        s.escrow.try_stop_stream(&id),
         Err(Ok(EscrowError::EscrowFrozen))
     );
+    s.escrow.unfreeze_escrow(&id);
+    assert!(s.escrow.try_withdraw_vested(&id).is_ok());
 }
 
 #[test]
@@ -8304,14 +8315,8 @@ fn fee_change_timelock_schedule_early_execute_and_execute() {
 
     assert_eq!(s.escrow.get_pending_fee_change(), None);
     s.escrow.schedule_fee_change(&300, &treasury);
-    assert_eq!(
-        s.escrow.get_pending_fee_change(),
-        Some(PendingFeeChange {
-            fee_bps: 300,
-            treasury: treasury.clone(),
-            eta: expected_eta,
-        })
-    );
+    // `events().all()` only holds the last invocation's events: read them
+    // before calling any other entrypoint.
     let ev = s
         .env
         .events()
@@ -8328,6 +8333,14 @@ fn fee_change_timelock_schedule_early_execute_and_execute() {
         <(u32, Address, u64)>::try_from_val(&s.env, &ev.2).unwrap(),
         (300, treasury.clone(), expected_eta)
     );
+    assert_eq!(
+        s.escrow.get_pending_fee_change(),
+        Some(PendingFeeChange {
+            fee_bps: 300,
+            treasury: treasury.clone(),
+            eta: expected_eta,
+        })
+    );
 
     // Early execute fails with UpgradeNotReady and leaves fee unchanged.
     s.env.ledger().set_timestamp(expected_eta - 1);
@@ -8340,8 +8353,6 @@ fn fee_change_timelock_schedule_early_execute_and_execute() {
     // At eta, execute succeeds and clears pending change.
     s.env.ledger().set_timestamp(expected_eta);
     s.escrow.execute_fee_change();
-    assert_eq!(s.escrow.get_pending_fee_change(), None);
-    assert_eq!(s.escrow.get_fee_config(), (300, Some(treasury.clone())));
     let ev = s
         .env
         .events()
@@ -8356,8 +8367,10 @@ fn fee_change_timelock_schedule_early_execute_and_execute() {
     );
     assert_eq!(
         <(u32, Address)>::try_from_val(&s.env, &ev.2).unwrap(),
-        (300, treasury)
+        (300, treasury.clone())
     );
+    assert_eq!(s.escrow.get_pending_fee_change(), None);
+    assert_eq!(s.escrow.get_fee_config(), (300, Some(treasury)));
 
     // Executing again fails with NoPendingUpgrade.
     assert_eq!(
@@ -8380,7 +8393,6 @@ fn fee_change_cancel_clears_pending_and_emits_event() {
     assert!(s.escrow.get_pending_fee_change().is_some());
 
     s.escrow.cancel_fee_change();
-    assert_eq!(s.escrow.get_pending_fee_change(), None);
     let ev = s
         .env
         .events()
@@ -8397,6 +8409,7 @@ fn fee_change_cancel_clears_pending_and_emits_event() {
         <(u32, Address)>::try_from_val(&s.env, &ev.2).unwrap(),
         (400, treasury)
     );
+    assert_eq!(s.escrow.get_pending_fee_change(), None);
 
     s.env
         .ledger()
@@ -9216,7 +9229,7 @@ fn withdraw_deposit_blocked_in_non_created_frozen_and_paused_states() {
     s.escrow.set_pause_flags(&s.admin, &0);
 
     s.escrow
-        .freeze_escrow(&id, &soroban_sdk::String::from_str(&s.env, "review"));
+        .freeze_escrow(&id, &symbol_short!("review"));
     assert_eq!(
         s.escrow.try_withdraw_deposit(&id, &s.client, &(10 * U)),
         Err(Ok(EscrowError::EscrowFrozen))
@@ -9458,7 +9471,16 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::FreelancerPage(_, _)
         | DataKey::Stream(_)
         | DataKey::Amendment(_)
-        | DataKey::AmendNonce(_) => {}
+        | DataKey::AmendNonce(_)
+        | DataKey::PendingFeeChange
+        | DataKey::DisputeOpenedAt(_)
+        | DataKey::MilestoneDue(_)
+        | DataKey::MilestoneReclaimed(_, _)
+        | DataKey::AllowedToken(_)
+        | DataKey::AllowlistEnabled
+        | DataKey::OpenCount(_)
+        | DataKey::MaxOpenEscrows
+        | DataKey::Evidence(_) => {}
     }
 }
 
@@ -9567,7 +9589,7 @@ fn golden_storage_types_xdr_vectors() {
         &env,
         "StoredEscrow::V1(EscrowContract)",
         stored_escrow,
-        "AAAAEAAAAAEAAAACAAAADwAAAAJWMQAAAAAAEQAAAAEAAAALAAAADwAAAAZjbGllbnQAAAAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAApmcmVlbGFuY2VyAAAAAAASAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAA1mdW5kZWRfYW1vdW50AAAAAAAACwAAAAAAAAAAAAAAABHhowAAAAAPAAAAAmlkAAAAAAAFAAAAAAAAAAEAAAAPAAAACm1pbGVzdG9uZXMAAAAAABAAAAABAAAAAgAAABEAAAABAAAAAgAAAA8AAAAGYW1vdW50AAAAAAALAAAAAAAAAAAAAAAABfXhAAAAAA8AAAAIcmVsZWFzZWQAAAAAAAAAAQAAABEAAAABAAAAAgAAAA8AAAAGYW1vdW50AAAAAAALAAAAAAAAAAAAAAAAC+vCAAAAAA8AAAAIcmVsZWFzZWQAAAAAAAAAAAAAAA8AAAAPcmVmdW5kZWRfYW1vdW50AAAAAAsAAAAAAAAAAAAAAAAAAAAAAAAADwAAAA9yZWxlYXNlZF9hbW91bnQAAAAACwAAAAAAAAAAAAAAAAX14QAAAAAPAAAAEXJlcHV0YXRpb25faXNzdWVkAAAAAAAAAAAAAAAAAAAPAAAABnN0YXR1cwAAAAAAEAAAAAEAAAABAAAADwAAAAZGdW5kZWQAAAAAAA8AAAAFdG9rZW4AAAAAAAASAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAADwAAAAx0b3RhbF9hbW91bnQAAAALAAAAAAAAAAAAAAAAEeGjAA==",
+        "AAAAEAAAAAEAAAACAAAADwAAAAJWMQAAAAAAEQAAAAEAAAALAAAADwAAAAZjbGllbnQAAAAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAApmcmVlbGFuY2VyAAAAAAASAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAA1mdW5kZWRfYW1vdW50AAAAAAAACgAAAAAAAAAAAAAAABHhowAAAAAPAAAAAmlkAAAAAAAFAAAAAAAAAAEAAAAPAAAACm1pbGVzdG9uZXMAAAAAABAAAAABAAAAAgAAABEAAAABAAAAAgAAAA8AAAAGYW1vdW50AAAAAAAKAAAAAAAAAAAAAAAABfXhAAAAAA8AAAAIcmVsZWFzZWQAAAAAAAAAAQAAABEAAAABAAAAAgAAAA8AAAAGYW1vdW50AAAAAAAKAAAAAAAAAAAAAAAAC+vCAAAAAA8AAAAIcmVsZWFzZWQAAAAAAAAAAAAAAA8AAAAPcmVmdW5kZWRfYW1vdW50AAAAAAoAAAAAAAAAAAAAAAAAAAAAAAAADwAAAA9yZWxlYXNlZF9hbW91bnQAAAAACgAAAAAAAAAAAAAAAAX14QAAAAAPAAAAEXJlcHV0YXRpb25faXNzdWVkAAAAAAAAAAAAAAAAAAAPAAAABnN0YXR1cwAAAAAAEAAAAAEAAAABAAAADwAAAAZGdW5kZWQAAAAAAA8AAAAFdG9rZW4AAAAAAAASAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAADwAAAAx0b3RhbF9hbW91bnQAAAAKAAAAAAAAAAAAAAAAEeGjAA==",
     );
 
     let receipt = EscrowReceipt {
@@ -9587,7 +9609,7 @@ fn golden_storage_types_xdr_vectors() {
         &env,
         "EscrowReceipt",
         receipt,
-        "AAAAEQAAAAEAAAALAAAADwAAAAZjbGllbnQAAAAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAAljbG9zZWRfYXQAAAAAAAAFAAAAAGVT8QAAAAAPAAAACmZyZWVsYW5jZXIAAAAAABIAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPAAAAAmlkAAAAAAAFAAAAAAAAAAEAAAAPAAAAD21pbGVzdG9uZV9jb3VudAAAAAADAAAAAgAAAA8AAAAPcmVmdW5kZWRfYW1vdW50AAAAAAsAAAAAAAAAAAAAAAAAAAAAAAAADwAAAA9yZWxlYXNlZF9hbW91bnQAAAAACwAAAAAAAAAAAAAAABHhowAAAAAPAAAAEXJlcHV0YXRpb25faXNzdWVkAAAAAAAAAAAAAAEAAAAPAAAABnN0YXR1cwAAAAAAEAAAAAEAAAABAAAADwAAAAlDb21wbGV0ZWQAAAAAAAAPAAAABXRva2VuAAAAAAAAEgAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAA8AAAAMdG90YWxfYW1vdW50AAAACwAAAAAAAAAAAAAAABHhowA=",
+        "AAAAEQAAAAEAAAALAAAADwAAAAZjbGllbnQAAAAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAAljbG9zZWRfYXQAAAAAAAAFAAAAAGVT8QAAAAAPAAAACmZyZWVsYW5jZXIAAAAAABIAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPAAAAAmlkAAAAAAAFAAAAAAAAAAEAAAAPAAAAD21pbGVzdG9uZV9jb3VudAAAAAADAAAAAgAAAA8AAAAPcmVmdW5kZWRfYW1vdW50AAAAAAoAAAAAAAAAAAAAAAAAAAAAAAAADwAAAA9yZWxlYXNlZF9hbW91bnQAAAAACgAAAAAAAAAAAAAAABHhowAAAAAPAAAAEXJlcHV0YXRpb25faXNzdWVkAAAAAAAAAAAAAAEAAAAPAAAABnN0YXR1cwAAAAAAEAAAAAEAAAABAAAADwAAAAlDb21wbGV0ZWQAAAAAAAAPAAAABXRva2VuAAAAAAAAEgAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAA8AAAAMdG90YWxfYW1vdW50AAAACgAAAAAAAAAAAAAAABHhowA=",
     );
 
     let panel = Panel {
@@ -9611,7 +9633,7 @@ fn golden_storage_types_xdr_vectors() {
         &env,
         "Stream(active)",
         stream_active,
-        "AAAAEQAAAAEAAAAEAAAADwAAAANlbmQAAAAABQAAAABlVUKAAAAADwAAAAVzdGFydAAAAAAAAAUAAAAAZVPxAAAAAA8AAAAKc3RvcHBlZF9hdAAAAAAAAQAAAA8AAAAJd2l0aGRyYXduAAAAAAAACwAAAAAAAAAAAAAAAAL68IA=",
+        "AAAAEQAAAAEAAAAEAAAADwAAAANlbmQAAAAABQAAAABlVUKAAAAADwAAAAVzdGFydAAAAAAAAAUAAAAAZVPxAAAAAA8AAAAKc3RvcHBlZF9hdAAAAAAAAQAAAA8AAAAJd2l0aGRyYXduAAAAAAAACgAAAAAAAAAAAAAAAAL68IA=",
     );
 
     let stream_stopped = Stream {
@@ -9624,7 +9646,7 @@ fn golden_storage_types_xdr_vectors() {
         &env,
         "Stream(stopped)",
         stream_stopped,
-        "AAAAEQAAAAEAAAAEAAAADwAAAANlbmQAAAAABQAAAABlVUKAAAAADwAAAAVzdGFydAAAAAAAAAUAAAAAZVPxAAAAAA8AAAAKc3RvcHBlZF9hdAAAAAAABQAAAABlVJnAAAAADwAAAAl3aXRoZHJhd24AAAAAAAALAAAAAAAAAAAAAAAAAvrwgA==",
+        "AAAAEQAAAAEAAAAEAAAADwAAAANlbmQAAAAABQAAAABlVUKAAAAADwAAAAVzdGFydAAAAAAAAAUAAAAAZVPxAAAAAA8AAAAKc3RvcHBlZF9hdAAAAAAABQAAAABlVJnAAAAADwAAAAl3aXRoZHJhd24AAAAAAAAKAAAAAAAAAAAAAAAAAvrwgA==",
     );
 
     let amendment = Amendment {
@@ -9636,7 +9658,7 @@ fn golden_storage_types_xdr_vectors() {
         &env,
         "Amendment",
         amendment,
-        "AAAAEQAAAAEAAAADAAAADwAAAAtuZXdfYW1vdW50cwAAAAAQAAAAAQAAAAIAAAALAAAAAAAAAAAAAAAACPDRgAAAAAsAAAAAAAAAAAAAAAAI8NGAAAAADwAAAAVub25jZQAAAAAAAAMAAAABAAAADwAAAAhwcm9wb3NlcgAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAAEQAAAAEAAAADAAAADwAAAAtuZXdfYW1vdW50cwAAAAAQAAAAAQAAAAIAAAAKAAAAAAAAAAAAAAAACPDRgAAAAAoAAAAAAAAAAAAAAAAI8NGAAAAADwAAAAVub25jZQAAAAAAAAMAAAABAAAADwAAAAhwcm9wb3NlcgAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     );
 
     let settlement = SettlementProposal {
@@ -9648,7 +9670,7 @@ fn golden_storage_types_xdr_vectors() {
         &env,
         "SettlementProposal",
         settlement,
-        "AAAAEQAAAAEAAAADAAAADwAAAApjcmVhdGVkX2F0AAAAAAAFAAAAAGVT8QAAAAAPAAAAEWZyZWVsYW5jZXJfYW1vdW50AAAAAAAACwAAAAAAAAAAAAAAAAcnDgAAAAAPAAAACHByb3Bvc2VyAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "AAAAEQAAAAEAAAADAAAADwAAAApjcmVhdGVkX2F0AAAAAAAFAAAAAGVT8QAAAAAPAAAAEWZyZWVsYW5jZXJfYW1vdW50AAAAAAAACgAAAAAAAAAAAAAAAAcnDgAAAAAPAAAACHByb3Bvc2VyAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     );
 
     let pending_upgrade = PendingUpgrade {
@@ -9680,7 +9702,7 @@ fn golden_storage_types_xdr_vectors() {
             weight_total: 100_000_000,
             rated_contracts: 2,
         },
-        "AAAAEQAAAAEAAAADAAAADwAAAA9yYXRlZF9jb250cmFjdHMAAAAAAwAAAAIAAAAPAAAADHdlaWdodF90b3RhbAAAAAsAAAAAAAAAAAAAAAAF9eEAAAAADwAAABN3ZWlnaHRlZF9yYXRpbmdfc3VtAAAAAAsAAAAAAAAAAAAAAAAdzWUA",
+        "AAAAEQAAAAEAAAADAAAADwAAAA9yYXRlZF9jb250cmFjdHMAAAAAAwAAAAIAAAAPAAAADHdlaWdodF90b3RhbAAAAAoAAAAAAAAAAAAAAAAF9eEAAAAADwAAABN3ZWlnaHRlZF9yYXRpbmdfc3VtAAAAAAoAAAAAAAAAAAAAAAAdzWUA",
     );
 
     assert_golden_xdr(
@@ -10257,8 +10279,8 @@ fn milestone_due_side_keys_extend_ttl() {
 /// stale file so the developer knows exactly what to update.
 #[test]
 fn deployment_metadata_readme_matches_testnet_json() {
-    let readme = include_str!("../../../../README.md");
-    let json = include_str!("../../../../deployments/testnet.json");
+    let readme = include_str!("../../../README.md");
+    let json = include_str!("../../../deployments/testnet.json");
 
     /// Pull the value that follows `"<key>": "` up to the closing `"`.
     fn extract<'a>(json: &'a str, key: &str) -> &'a str {
@@ -10309,8 +10331,8 @@ fn dispute_on_funded_escrow_with_held_funds_succeeds() {
         &s.client, &s.freelancer, &s.token.address,
         &vec![&s.env, 1_000_000_000i128],
     );
-    s.token.mint(&s.client, &1_000_000_000i128);
-    s.escrow.deposit_funds(&id, &s.client, &1_000_000_000i128);
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&s.client, &1_000_000_000i128);
+    s.escrow.deposit_funds(&id, &1_000_000_000i128);
     open_dispute_bonded(&s, &id, &s.freelancer);
     let c = s.escrow.get_contract(&id);
     assert!(matches!(c.status, ContractStatus::Disputed));
@@ -10588,4 +10610,749 @@ fn sequential_cancel_does_not_strand_a_submitted_later_milestone() {
     assert_eq!(s.token.balance(&s.freelancer), 200 * U);
     assert_eq!(s.token.balance(&s.escrow.address), 0);
     assert_flow_conserved(&s, id);
+}
+
+// ---------------------------------------------------------------------------
+// Open-escrow cap, dispute evidence, compaction cleanup, stream disputes and
+// change-order guards (moved from the orphaned src/test/ split, which never
+// compiled alongside test.rs).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dispute_evidence_enforces_party_cap_pause_and_freeze() {
+    let s = setup();
+    let id = funded_escrow(&s);
+    open_dispute_bonded(&s, &id, &s.freelancer);
+    let hash = BytesN::from_array(&s.env, &[1; 32]);
+
+    s.escrow.set_pause_flags(&s.admin, &PAUSE_DISPUTE);
+    assert_eq!(
+        s.escrow.try_submit_evidence(&id, &s.client, &hash),
+        Err(Ok(EscrowError::Paused))
+    );
+    s.escrow.set_pause_flags(&s.admin, &0);
+
+    s.escrow.freeze_escrow(&id, &symbol_short!("hold"));
+    assert_eq!(
+        s.escrow.try_submit_evidence(&id, &s.client, &hash),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+    s.escrow.unfreeze_escrow(&id);
+
+    for index in 0..MAX_EVIDENCE_PER_PARTY {
+        let hash = BytesN::from_array(&s.env, &[index as u8; 32]);
+        s.escrow.submit_evidence(&id, &s.client, &hash);
+    }
+    assert_eq!(
+        s.escrow.try_submit_evidence(&id, &s.client, &hash),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+    s.escrow.submit_evidence(&id, &s.freelancer, &hash);
+    assert_eq!(
+        s.escrow.get_evidence(&id).len(),
+        MAX_EVIDENCE_PER_PARTY + 1
+    );
+}
+
+#[test]
+fn dispute_evidence_is_party_only_and_emits_event() {
+    let s = setup();
+    let id = funded_escrow(&s);
+    let hash = BytesN::from_array(&s.env, &[7; 32]);
+    let outsider = Address::generate(&s.env);
+
+    assert_eq!(
+        s.escrow.try_submit_evidence(&id, &s.client, &hash),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    open_dispute_bonded(&s, &id, &s.client);
+    assert_eq!(
+        s.escrow.try_submit_evidence(&id, &outsider, &hash),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    set_ts(&s.env, 1_234);
+    s.escrow.submit_evidence(&id, &s.client, &hash);
+    let freelancer_hash = BytesN::from_array(&s.env, &[9; 32]);
+    s.escrow
+        .submit_evidence(&id, &s.freelancer, &freelancer_hash);
+    // Read the event before any further invocation replaces the event log.
+    assert_eq!(
+        last_escrow_event::<EvidenceEvent>(&s, "evidence", id),
+        Some(EvidenceEvent {
+            submitter: s.freelancer.clone(),
+            evidence_hash: BytesN::from_array(&s.env, &[9; 32]),
+            submitted_at: 1_234,
+        })
+    );
+    assert_eq!(
+        s.escrow.get_evidence(&id),
+        vec![
+            &s.env,
+            (s.client.clone(), hash.clone(), 1_234),
+            (s.freelancer.clone(), freelancer_hash, 1_234),
+        ]
+    );
+}
+
+#[test]
+fn dispute_evidence_ttl_extends_and_settlement_clears_it() {
+    let s = setup();
+    let id = funded_escrow(&s);
+    open_dispute_bonded(&s, &id, &s.client);
+    let hash = BytesN::from_array(&s.env, &[3; 32]);
+    s.escrow.submit_evidence(&id, &s.client, &hash);
+
+    let start = s.env.ledger().sequence();
+    s.env.ledger().set_sequence_number(QUIET);
+    assert!(persistent_ttl(&s, &DataKey::Evidence(id)) < PERSISTENT_TTL_THRESHOLD);
+    s.escrow.extend_escrow_ttl(&id);
+    assert!(persistent_ttl(&s, &DataKey::Evidence(id)) >= PERSISTENT_TTL_THRESHOLD);
+    // Rewind so the token contract (not bumped above) is live again for settlement.
+    s.env.ledger().set_sequence_number(start);
+
+    resolve_refunding_bond(&s, &id, &5_000);
+    assert!(s.escrow.get_evidence(&id).is_empty());
+    s.env.as_contract(&s.escrow.address, || {
+        assert!(!s.env.storage().persistent().has(&DataKey::Evidence(id)));
+    });
+}
+
+#[test]
+fn admin_sets_open_escrow_cap_and_emits_event() {
+    let s = setup();
+    // Default is unlimited: no cap is stored and creation is unrestricted.
+    s.escrow.set_max_open_escrows(&0);
+    s.escrow.set_max_open_escrows(&2);
+
+    let (topics, data) = last_global_event(&s);
+    let topic: Symbol = topics.get(0).unwrap().try_into_val(&s.env).unwrap();
+    assert_eq!(topic, symbol_short!("max_open"));
+    let value: u32 = data.try_into_val(&s.env).unwrap();
+    assert_eq!(value, 2);
+
+    s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    assert!(s
+        .escrow
+        .try_create_contract(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 100 * U],
+        )
+        .is_err());
+}
+
+#[test]
+fn open_escrow_cap_is_admin_only() {
+    let s = setup();
+    s.env.mock_auths(&[]);
+    assert!(s.escrow.try_set_max_open_escrows(&1).is_err());
+
+    // The failed attempt leaves the default (unlimited) in place.
+    s.env.mock_all_auths();
+    for _ in 0..3 {
+        s.escrow.create_contract(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 100 * U],
+        );
+    }
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 3);
+}
+
+#[test]
+fn change_order_reopen_uses_and_respects_open_escrow_cap() {
+    let s = setup();
+    s.escrow.set_max_open_escrows(&1);
+    let id = create_open_escrow(&s);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.release_milestone(&id, &0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Completed);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+
+    let blocker = create_open_escrow(&s);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+
+    s.escrow.propose_change_order(&id, &vec![&s.env, 50 * U]);
+    // Reopening would exceed the cap: rejected and the escrow stays completed.
+    assert_eq!(
+        s.escrow.try_accept_change_order(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Completed);
+    assert_eq!(c.total_amount, 100 * U);
+    assert_eq!(c.milestones.len(), 1);
+    assert!(s.escrow.get_change_order(&id).is_some());
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+
+    s.escrow.cancel_contract(&blocker);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+
+    let (added, total) = s.escrow.accept_change_order(&id);
+    assert_eq!((added, total), (1, 50 * U));
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Created);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+}
+
+/// Creates a minimal unfunded escrow for the setup client.
+fn create_open_escrow(s: &Setup) -> u64 {
+    s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    )
+}
+
+#[test]
+fn open_escrow_cap_blocks_creation_at_limit_and_frees_on_completion() {
+    let s = setup();
+    s.escrow.set_max_open_escrows(&2);
+
+    let first = create_open_escrow(&s);
+    s.escrow.deposit_funds(&first, &(100 * U));
+    let second = create_open_escrow(&s);
+    s.escrow.deposit_funds(&second, &(100 * U));
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 2);
+
+    // Every creation entry point shares the same `build_escrow` guard.
+    assert_eq!(
+        s.escrow.try_create_contract(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 100 * U],
+        ),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_create_and_fund(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 100 * U],
+        ),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_create_stream(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &(100 * U),
+            &0u64,
+            &7_200u64,
+        ),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    // Rejected creations neither increment the counter nor move tokens.
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 2);
+    assert_eq!(s.token.balance(&s.client), 800 * U);
+
+    s.escrow.release_milestone(&first, &0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    let third = create_open_escrow(&s);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 2);
+    assert_eq!(
+        s.escrow.get_contract(&third).status,
+        ContractStatus::Created
+    );
+}
+
+#[test]
+fn open_escrow_cap_defaults_to_unlimited() {
+    let s = setup();
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    for expected in 1..=5u32 {
+        let id = create_open_escrow(&s);
+        assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Created);
+        assert_eq!(s.escrow.get_open_escrows(&s.client), expected);
+    }
+}
+
+#[test]
+fn open_escrow_counts_are_per_client() {
+    let s = setup();
+    s.escrow.set_max_open_escrows(&1);
+    let other = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&other, &(100 * U));
+
+    let first = create_open_escrow(&s);
+    let second = s.escrow.create_contract(
+        &other,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_open_escrows(&other), 1);
+
+    // Each client is independently at its own cap.
+    assert!(s
+        .escrow
+        .try_create_contract(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 100 * U],
+        )
+        .is_err());
+    assert!(s
+        .escrow
+        .try_create_contract(
+            &other,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 100 * U],
+        )
+        .is_err());
+
+    s.escrow.cancel_contract(&first);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    assert_eq!(s.escrow.get_open_escrows(&other), 1);
+    assert_eq!(
+        s.escrow.get_contract(&second).client,
+        other,
+        "the other client's escrow is tracked independently"
+    );
+}
+
+#[test]
+fn open_escrow_slot_freed_on_cancellation_and_counter_never_underflows() {
+    let s = setup();
+    s.escrow.set_max_open_escrows(&1);
+
+    let first = create_open_escrow(&s);
+    s.escrow.deposit_funds(&first, &(100 * U));
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    s.escrow.cancel_contract(&first);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+
+    // A repeated terminal call is rejected and cannot decrement again.
+    assert_eq!(
+        s.escrow.try_cancel_contract(&first),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+
+    let second = create_open_escrow(&s);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    s.escrow.cancel_contract(&second);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+}
+
+#[test]
+fn open_escrow_slot_freed_on_dispute_resolution() {
+    let s = setup();
+    s.escrow.set_max_open_escrows(&1);
+    let id = create_open_escrow(&s);
+    s.escrow.deposit_funds(&id, &(100 * U));
+
+    open_dispute_bonded(&s, &id, &s.client);
+    // A disputed escrow is still open and still occupies its slot.
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    s.escrow.resolve_dispute(&s.admin, &id, &5_000, &true);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+}
+
+#[test]
+fn open_escrow_slot_freed_on_emergency_withdrawal() {
+    let s = setup();
+    s.escrow.set_max_open_escrows(&1);
+    let id = create_open_escrow(&s);
+    s.escrow.deposit_funds(&id, &(100 * U));
+
+    s.escrow.set_paused(&s.admin, &true);
+    set_now(&s.env, EMERGENCY_EXIT_DELAY_SECS + 1);
+    s.escrow.emergency_withdraw(&id, &s.client);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+}
+
+#[test]
+fn open_escrow_slot_freed_on_expiry() {
+    let s = setup();
+    s.escrow.set_max_open_escrows(&1);
+    let id = create_open_escrow(&s);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+
+    set_now(&s.env, FUNDING_WINDOW_SECS + 1);
+    s.escrow.expire_unfunded(&id);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    create_open_escrow(&s);
+}
+
+#[test]
+fn open_escrow_slot_freed_on_resignation() {
+    let s = setup();
+    s.escrow.set_max_open_escrows(&1);
+    let id = create_open_escrow(&s);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+
+    s.escrow.resign(&id);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    create_open_escrow(&s);
+}
+
+#[test]
+fn open_escrow_slot_freed_on_stream_completion() {
+    let s = setup();
+    s.escrow.set_max_open_escrows(&1);
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &0u64,
+        &7_200u64,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 7_200);
+
+    s.escrow.withdraw_vested(&id);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Completed);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+}
+
+#[test]
+fn open_escrow_slot_freed_on_stream_termination() {
+    let s = setup();
+    s.escrow.set_max_open_escrows(&1);
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &0u64,
+        &7_200u64,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 2_880);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+
+    s.escrow.stop_stream(&id);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+}
+
+#[test]
+fn compact_reclaims_side_entries_and_keeps_read_paths() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.cancel_contract(&id);
+
+    let rating = RatingRecord {
+        freelancer: s.freelancer.clone(),
+        rating: 5,
+        issued_at: 0,
+        voided: false,
+    };
+    let removable = [
+        DataKey::FundBy(id),
+        DataKey::Funders(id),
+        DataKey::Frozen(id),
+        DataKey::Payout(id),
+        DataKey::Team(id),
+        DataKey::ClosedAt(id),
+        DataKey::Sequential(id),
+        DataKey::Terms(id),
+        DataKey::MilestoneSpecs(id),
+        DataKey::DisputeBond(id),
+        DataKey::Settlement(id),
+        DataKey::ReviewWindow(id),
+        DataKey::EscrowFee(id),
+        DataKey::Bonus(id),
+        DataKey::Votes(id),
+        DataKey::ChangeOrder(id),
+        DataKey::Stream(id),
+        DataKey::Amendment(id),
+        DataKey::AmendNonce(id),
+        DataKey::MilestoneDue(id),
+        DataKey::DisputeOpenedAt(id),
+        DataKey::Submitted(id, 0),
+        DataKey::Delivery(id, 0),
+        DataKey::MilestonePaid(id, 0),
+        DataKey::MilestoneReclaimed(id, 0),
+    ];
+    let retained = [
+        DataKey::Rating(id),
+        DataKey::RatingWeight(id),
+        DataKey::Resigned(id),
+        DataKey::ClientRated(id),
+    ];
+
+    s.env.as_contract(&s.escrow.address, || {
+        for key in removable.iter() {
+            s.env.storage().persistent().set(key, &true);
+            assert!(s.env.storage().persistent().has(key));
+        }
+        // Keep a stored `Frozen` entry so its removal is checked, but not
+        // frozen: a frozen escrow must not be compacted.
+        s.env.storage().persistent().set(&DataKey::Frozen(id), &false);
+        s.env
+            .storage()
+            .persistent()
+            .set(&DataKey::ClosedAt(id), &0u64);
+        s.env.storage().persistent().set(&DataKey::Rating(id), &rating);
+        s.env
+            .storage()
+            .persistent()
+            .set(&DataKey::RatingWeight(id), &(100 * U));
+        s.env
+            .storage()
+            .persistent()
+            .set(&DataKey::Resigned(id), &true);
+        s.env
+            .storage()
+            .persistent()
+            .set(&DataKey::ClientRated(id), &true);
+        for key in retained.iter() {
+            assert!(s.env.storage().persistent().has(key));
+        }
+    });
+
+    let escrow_balance_before = s.token.balance(&s.escrow.address);
+    let liability_before = s.escrow.get_liability(&s.token.address);
+    s.escrow.compact_escrow(&id);
+
+    s.env.as_contract(&s.escrow.address, || {
+        for key in removable.iter() {
+            assert!(!s.env.storage().persistent().has(key));
+        }
+        for key in retained.iter() {
+            assert!(s.env.storage().persistent().has(key));
+        }
+        assert!(!s.env.storage().persistent().has(&DataKey::ContractV(id)));
+        assert!(!s.env.storage().persistent().has(&DataKey::Contract(id)));
+        assert!(s.env.storage().persistent().has(&DataKey::Receipt(id)));
+    });
+
+    assert_eq!(s.escrow.get_rating(&id), Some(rating));
+    assert!(s.escrow.was_resigned(&id));
+    assert!(s.escrow.get_receipt(&id).is_some());
+    s.escrow.extend_escrow_ttl(&id);
+    s.escrow.void_rating(&id, &symbol_short!("fraud"));
+    assert_eq!(s.token.balance(&s.escrow.address), escrow_balance_before);
+    assert_eq!(s.escrow.get_liability(&s.token.address), liability_before);
+}
+
+/// Opens a dispute on a funded stream (withdrawing the half vested so far when
+/// `withdraw_first` is set) and resolves it at `bps`. The split must cover only
+/// the balance still held by the escrow: previously withdrawn pay is never paid
+/// twice, refunded again, or lost.
+fn assert_stream_dispute_accounting(withdraw_first: bool, bps: u32) {
+    let s = setup();
+    let amount = 100 * U;
+    let id = funded_stream(&s, amount);
+    at_time(&s.env, 3_600);
+
+    let mut withdrawn = 0;
+    if withdraw_first {
+        withdrawn = s.escrow.withdraw_vested(&id);
+        assert_eq!(withdrawn, 50 * U);
+    }
+    check_invariants(&s.escrow.get_contract(&id));
+    let client_before = s.token.balance(&s.client);
+    let freelancer_before = s.token.balance(&s.freelancer);
+
+    open_dispute_bonded(&s, &id, &s.client);
+    // Disputing freezes the still-held balance, not the withdrawn part.
+    let held = amount - withdrawn;
+    assert_eq!(
+        s.escrow.get_liability(&s.token.address),
+        held + dispute_bond(amount)
+    );
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+
+    s.escrow.resolve_dispute(&s.admin, &id, &bps, &true);
+
+    let to_freelancer = mul_bps(held, bps);
+    let to_client = held - to_freelancer;
+    assert_eq!(
+        s.token.balance(&s.freelancer),
+        freelancer_before + to_freelancer
+    );
+    // The opener's bond was minted for the dispute and returns to the opener,
+    // so the client ends with its share of the held balance plus that bond.
+    assert_eq!(
+        s.token.balance(&s.client),
+        client_before + to_client + dispute_bond(amount)
+    );
+
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Resolved);
+    assert_eq!(c.total_amount, amount);
+    assert_eq!(c.released_amount, withdrawn + to_freelancer);
+    assert_eq!(c.funded_amount, c.released_amount);
+    assert_eq!(c.refunded_amount, to_client);
+    check_invariants(&c);
+
+    // The stream schedule is untouched: withdrawn still records exactly what
+    // `withdraw_vested` paid before the dispute.
+    let stream = s.escrow.get_stream(&id);
+    assert_eq!(stream.withdrawn, withdrawn);
+    assert_eq!(stream.stopped_at, None);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+}
+
+#[test]
+fn change_order_rejected_on_stream_escrows() {
+    let s = setup();
+    let id = funded_stream(&s, 100 * U);
+    at_time(&s.env, 1_800);
+    let contract_before = s.escrow.get_contract(&id);
+    let stream_before = s.escrow.get_stream(&id);
+
+    assert_eq!(
+        s.escrow
+            .try_propose_change_order(&id, &vec![&s.env, 50 * U]),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(s.escrow.get_change_order(&id), None);
+    assert_eq!(s.escrow.get_contract(&id), contract_before);
+    assert_eq!(s.escrow.get_stream(&id), stream_before);
+
+    // Accepting is guarded before the proposal lookup, so a stream escrow always
+    // reports InvalidStatus (never ChangeOrderNotFound).
+    assert_eq!(
+        s.escrow.try_accept_change_order(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    let after = s.escrow.get_contract(&id);
+    assert_eq!(after, contract_before);
+    assert_eq!(after.milestones.len(), 1);
+    assert_eq!(after.milestones.get(0).unwrap().amount, 100 * U);
+    assert_eq!(after.status, ContractStatus::Funded);
+    assert_eq!(after.funded_amount, 100 * U);
+    assert_eq!(after.released_amount, 0);
+    assert_eq!(s.escrow.get_stream(&id), stream_before);
+    assert_eq!(s.escrow.get_change_order(&id), None);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+}
+
+/// Creates a fully funded 100-unit stream vesting linearly over two hours.
+fn funded_stream(s: &Setup, amount: i128) -> u64 {
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &amount,
+        &0u64,
+        &7_200u64,
+    );
+    s.escrow.deposit_funds(&id, &amount);
+    id
+}
+
+#[test]
+fn reject_change_order_respects_pause_and_freeze() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.propose_change_order(&id, &vec![&s.env, 50 * U]);
+
+    s.escrow.set_pause_flags(&s.admin, &PAUSE_CREATE);
+    assert_eq!(
+        s.escrow.try_reject_change_order(&id),
+        Err(Ok(EscrowError::Paused))
+    );
+    assert!(s.escrow.get_change_order(&id).is_some());
+
+    s.escrow.set_pause_flags(&s.admin, &0);
+    s.escrow.freeze_escrow(&id, &symbol_short!("dispute"));
+    assert_eq!(
+        s.escrow.try_reject_change_order(&id),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+    assert!(s.escrow.get_change_order(&id).is_some());
+
+    s.escrow.unfreeze_escrow(&id);
+    s.escrow.reject_change_order(&id);
+    assert!(s.escrow.get_change_order(&id).is_none());
+}
+
+#[test]
+fn stream_dispute_after_partial_withdrawal_at_0_bps() {
+    assert_stream_dispute_accounting(true, 0);
+}
+
+#[test]
+fn stream_dispute_after_partial_withdrawal_at_100_bps() {
+    assert_stream_dispute_accounting(true, 10_000);
+}
+
+#[test]
+fn stream_dispute_after_partial_withdrawal_at_50_bps() {
+    assert_stream_dispute_accounting(true, 5_000);
+}
+
+#[test]
+fn stream_dispute_before_withdrawal_at_0_bps() {
+    assert_stream_dispute_accounting(false, 0);
+}
+
+#[test]
+fn stream_dispute_before_withdrawal_at_100_bps() {
+    assert_stream_dispute_accounting(false, 10_000);
+}
+
+#[test]
+fn stream_dispute_before_withdrawal_at_50_bps() {
+    assert_stream_dispute_accounting(false, 5_000);
+}
+
+#[test]
+fn stream_withdraw_and_stop_rejected_while_disputed() {
+    let s = setup();
+    let amount = 100 * U;
+    let id = funded_stream(&s, amount);
+    at_time(&s.env, 3_600);
+    open_dispute_bonded(&s, &id, &s.client);
+
+    let contract_before = s.escrow.get_contract(&id);
+    let stream_before = s.escrow.get_stream(&id);
+    assert_eq!(
+        s.escrow.try_withdraw_vested(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_stop_stream(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(s.escrow.get_contract(&id), contract_before);
+    assert_eq!(s.escrow.get_stream(&id), stream_before);
+    assert_eq!(
+        s.escrow.get_liability(&s.token.address),
+        amount + dispute_bond(amount)
+    );
 }
