@@ -439,6 +439,16 @@ pub struct ClaimEvent {
     pub amount: i128,
 }
 
+/// `(1, "claimable")` — a payout whose token transfer failed was recorded as a
+/// claimable credit for `recipient` instead of reverting the operation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimableEvent {
+    pub recipient: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
 /// `(1, "rel_part", id)` — the client released a partial amount of a milestone.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -644,6 +654,8 @@ enum DataKey {
     MaxOpenEscrows,
     /// Dispute evidence `(submitter, hash, submitted_at)` in submission order.
     Evidence(u64),
+    /// Unclaimed credit `(recipient, token)` for a payout whose transfer failed.
+    Claimable(Address, Address),
 }
 
 #[contract]
@@ -867,6 +879,11 @@ fn bump_instance(env: &Env) {
 /// misreporting tokens would otherwise let recorded balances drift above what
 /// the contract holds, and later payouts would spend other escrows' tokens.
 /// Any mismatch fails with `TransferAmountMismatch`, reverting the whole call.
+///
+/// This reverts when the token transfer itself fails. Outgoing
+/// contract-to-recipient payouts use [`transfer_payout`] instead, which records
+/// a claimable credit for a recipient that cannot receive rather than blocking
+/// the operation.
 fn transfer_checked(
     env: &Env,
     token_addr: &Address,
@@ -901,6 +918,38 @@ fn transfer_checked(
     Ok(())
 }
 
+/// Pays `amount` out of the contract to `to`. Unlike [`transfer_checked`], a
+/// recipient that cannot receive (deauthorized or missing trustline on a
+/// Stellar asset, etc.) does not block the whole operation: the amount is
+/// recorded as a claimable credit for `to` (see [`Escrow::claim_funds`]) and
+/// stays in the token liability until claimed. Successful transfers keep the
+/// [`EscrowError::TransferAmountMismatch`] balance-delta check.
+fn transfer_payout(
+    env: &Env,
+    token_addr: &Address,
+    to: &Address,
+    amount: i128,
+) -> Result<(), EscrowError> {
+    if amount <= 0 {
+        return Ok(());
+    }
+    let this = env.current_contract_address();
+    let client = token::Client::new(env, token_addr);
+    let before = client.balance(&this);
+    if !matches!(client.try_transfer(&this, to, &amount), Ok(Ok(()))) {
+        // Recipient cannot receive: hold the amount as a claimable credit.
+        return credit_claimable(env, to, token_addr, amount);
+    }
+    let after = client.balance(&this);
+    let delta = before
+        .checked_sub(after)
+        .ok_or(EscrowError::TransferAmountMismatch)?;
+    if delta != amount {
+        return Err(EscrowError::TransferAmountMismatch);
+    }
+    Ok(())
+}
+
 // Liability helper functions: aggregate per-token amount the contract owes to live escrows.
 fn liability_of(env: &Env, token: &Address) -> i128 {
     env.storage()
@@ -930,6 +979,39 @@ fn sub_liability(env: &Env, token: &Address, amount: i128) -> Result<(), EscrowE
         .checked_sub(amount)
         .ok_or(EscrowError::ArithmeticOverflow)?;
     set_liability(env, token, updated);
+    Ok(())
+}
+
+/// Outstanding claimable credit `(recipient, token)` a recipient has not yet claimed.
+fn claimable_of(env: &Env, recipient: &Address, token: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Claimable(recipient.clone(), token.clone()))
+        .unwrap_or(0)
+}
+
+/// Records `amount` as a claimable credit for `recipient` after a payout
+/// transfer failed. The amount stays in the token liability until claimed (see
+/// [`Escrow::claim_funds`]) so `sweep_surplus` can never take it.
+fn credit_claimable(
+    env: &Env,
+    recipient: &Address,
+    token: &Address,
+    amount: i128,
+) -> Result<(), EscrowError> {
+    if amount <= 0 {
+        return Ok(());
+    }
+    let key = DataKey::Claimable(recipient.clone(), token.clone());
+    let updated = claimable_of(env, recipient, token)
+        .checked_add(amount)
+        .ok_or(EscrowError::ArithmeticOverflow)?;
+    env.storage().persistent().set(&key, &updated);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+    add_liability(env, token, amount)?;
+    events::claimable(env, recipient, token, amount);
     Ok(())
 }
 
@@ -1061,7 +1143,6 @@ fn distribute(
     let remainder = amount
         .checked_sub(floor_total)
         .ok_or(EscrowError::ArithmeticOverflow)?;
-    let this = env.current_contract_address();
     let mut is_lead = true;
     for (payee, bps) in payees.iter() {
         let mut share = mul_bps(amount, bps);
@@ -1071,7 +1152,7 @@ fn distribute(
                 .ok_or(EscrowError::ArithmeticOverflow)?;
             is_lead = false;
         }
-        transfer_checked(env, token_addr, &this, &payee, share)?;
+        transfer_payout(env, token_addr, &payee, share)?;
     }
     Ok(())
 }
@@ -1103,21 +1184,20 @@ fn pay_out_with_fee(env: &Env, c: &EscrowContract, amount: i128, fee: i128) -> R
     if amount <= 0 {
         return Ok(());
     }
-    let this = env.current_contract_address();
     if fee > 0 {
         let treasury: Address = env
             .storage()
             .instance()
             .get(&DataKey::Treasury)
             .ok_or(EscrowError::NotInitialized)?;
-        transfer_checked(env, &c.token, &this, &treasury, fee)?;
+        transfer_payout(env, &c.token, &treasury, fee)?;
     }
     let net = amount
         .checked_sub(fee)
         .ok_or(EscrowError::ArithmeticOverflow)?;
     let payees = team_split(env, c.id);
     if payees.is_empty() {
-        transfer_checked(env, &c.token, &this, &payee(env, c), net)?;
+        transfer_payout(env, &c.token, &payee(env, c), net)?;
     } else {
         distribute(env, &c.token, &payees, net)?;
     }
@@ -1670,7 +1750,7 @@ fn settle(
         } else {
             c.freelancer.clone()
         };
-        transfer_checked(env, &c.token, &env.current_contract_address(), &recipient, amount)?;
+        transfer_payout(env, &c.token, &recipient, amount)?;
         sub_liability(env, &c.token, amount)?;
         #[cfg(any(test, debug_assertions))]
         assert_solvent(env, &c.token);
@@ -1831,7 +1911,6 @@ fn refund_funders(env: &Env, c: &EscrowContract, refund: i128) -> Result<(), Esc
     if refund <= 0 {
         return Ok(());
     }
-    let this = env.current_contract_address();
     let funders: Map<Address, i128> = env
         .storage()
         .persistent()
@@ -1839,7 +1918,7 @@ fn refund_funders(env: &Env, c: &EscrowContract, refund: i128) -> Result<(), Esc
         .unwrap_or_else(|| Map::new(env));
     let total_funded = c.funded_amount;
     if funders.is_empty() || total_funded <= 0 {
-        transfer_checked(env, &c.token, &this, &c.client, refund)?;
+        transfer_payout(env, &c.token, &c.client, refund)?;
         return Ok(());
     }
     let mut remaining = refund;
@@ -1851,7 +1930,7 @@ fn refund_funders(env: &Env, c: &EscrowContract, refund: i128) -> Result<(), Esc
             .ok_or(EscrowError::ArithmeticOverflow)?
             / total_funded;
         if share > 0 {
-            transfer_checked(env, &c.token, &this, &funder, share)?;
+            transfer_payout(env, &c.token, &funder, share)?;
             remaining = remaining
                 .checked_sub(share)
                 .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -1863,7 +1942,7 @@ fn refund_funders(env: &Env, c: &EscrowContract, refund: i128) -> Result<(), Esc
     }
     if remaining > 0 {
         let to = largest.unwrap_or_else(|| c.client.clone());
-        transfer_checked(env, &c.token, &this, &to, remaining)?;
+        transfer_payout(env, &c.token, &to, remaining)?;
     }
     Ok(())
 }
@@ -1880,7 +1959,6 @@ fn refund_funders_shrink(
     if refund <= 0 {
         return Ok(());
     }
-    let this = env.current_contract_address();
     let key = DataKey::Funders(c.id);
     let funders: Map<Address, i128> = env
         .storage()
@@ -1889,7 +1967,7 @@ fn refund_funders_shrink(
         .unwrap_or_else(|| Map::new(env));
     let total_funded = c.funded_amount;
     if funders.is_empty() || total_funded <= 0 {
-        transfer_checked(env, &c.token, &this, &c.client, refund)?;
+        transfer_payout(env, &c.token, &c.client, refund)?;
         return Ok(());
     }
     let mut remaining = refund;
@@ -1902,7 +1980,7 @@ fn refund_funders_shrink(
             .ok_or(EscrowError::ArithmeticOverflow)?
             / total_funded;
         if share > 0 {
-            transfer_checked(env, &c.token, &this, &funder, share)?;
+            transfer_payout(env, &c.token, &funder, share)?;
             remaining = remaining
                 .checked_sub(share)
                 .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -1918,7 +1996,7 @@ fn refund_funders_shrink(
     }
     if remaining > 0 {
         let to = largest.clone().unwrap_or_else(|| c.client.clone());
-        transfer_checked(env, &c.token, &this, &to, remaining)?;
+        transfer_payout(env, &c.token, &to, remaining)?;
         if let Some(funder) = largest {
             let kept = left.get(funder.clone()).unwrap_or(0);
             left.set(funder, kept.saturating_sub(remaining).max(0));
@@ -2340,7 +2418,7 @@ impl Escrow {
             .get::<_, (Address, i128)>(&bond_key)
         {
             env.storage().persistent().remove(&bond_key);
-            transfer_checked(&env, &c.token, &env.current_contract_address(), &opener, bond)?;
+            transfer_payout(&env, &c.token, &opener, bond)?;
             sub_liability(&env, &c.token, bond)?;
         }
         #[cfg(any(test, debug_assertions))]
@@ -2359,6 +2437,42 @@ impl Escrow {
     /// Returns the active per-token liability counter.
     pub fn get_liability(env: Env, token: Address) -> i128 {
         liability_of(&env, &token)
+    }
+
+    /// Outstanding claimable credit for `(recipient, token)`; `0` if none.
+    pub fn get_claimable(env: Env, recipient: Address, token: Address) -> i128 {
+        claimable_of(&env, &recipient, &token)
+    }
+
+    /// Claims a previously-recorded claimable credit for `recipient`.
+    ///
+    /// When a payout transfer fails (see `transfer_checked`), the amount is
+    /// credited under `DataKey::Claimable(recipient, token)` and kept in the
+    /// token liability. This retries the transfer, so the recipient can collect
+    /// once it can receive again: on success the credit is cleared and the
+    /// liability reduced, and the amount paid is returned. Returns `0` when
+    /// there is nothing to claim or the retry still fails (the credit is
+    /// preserved for a later claim). Gated by `PAUSE_RELEASE`.
+    pub fn claim_funds(env: Env, recipient: Address, token: Address) -> Result<i128, EscrowError> {
+        require_not_paused(&env, PAUSE_RELEASE)?;
+        recipient.require_auth();
+        let amount = claimable_of(&env, &recipient, &token);
+        if amount <= 0 {
+            return Ok(0);
+        }
+        let this = env.current_contract_address();
+        let client = token::Client::new(&env, &token);
+        if !matches!(client.try_transfer(&this, &recipient, &amount), Ok(Ok(()))) {
+            // Still unable to receive: keep the credit for a later retry.
+            return Ok(0);
+        }
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Claimable(recipient.clone(), token.clone()));
+        sub_liability(&env, &token, amount)?;
+        #[cfg(any(test, debug_assertions))]
+        assert_solvent(&env, &token);
+        Ok(amount)
     }
 
     /// Admin-only: sweeps untracked token surplus above aggregate liabilities.
@@ -4002,7 +4116,7 @@ impl Escrow {
             .get::<_, (Address, i128)>(&bond_key)
         {
             env.storage().persistent().remove(&bond_key);
-            transfer_checked(&env, &c.token, &env.current_contract_address(), &opener, bond)?;
+            transfer_payout(&env, &c.token, &opener, bond)?;
             sub_liability(&env, &c.token, bond)?;
         }
         #[cfg(any(test, debug_assertions))]
@@ -5366,6 +5480,21 @@ mod events {
         env.events().publish(
             escrow_topic(symbol_short!("claim"), id),
             ClaimEvent { index, amount },
+        );
+    }
+
+    /// Emits `(EVENT_SCHEMA_V, "claimable")` with a [`ClaimableEvent`] payload
+    /// when a failed payout is recorded as a claimable credit.
+    ///
+    /// Returns `()`; performs no storage reads and cannot fail.
+    pub fn claimable(env: &Env, recipient: &Address, token: &Address, amount: i128) {
+        env.events().publish(
+            (EVENT_SCHEMA_V, symbol_short!("claimable")),
+            ClaimableEvent {
+                recipient: recipient.clone(),
+                token: token.clone(),
+                amount,
+            },
         );
     }
 
