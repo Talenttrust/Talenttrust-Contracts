@@ -8644,6 +8644,56 @@ fn extend_reputation_ttl_keeps_reputation_alive() {
     );
 }
 
+#[test]
+fn extend_reputation_ttl_keeps_all_records_alive() {
+    let s = setup();
+    let dual = Address::generate(&s.env);
+    let other_party = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&dual, &(200 * U));
+
+    // dual is the freelancer here, producing Reputation/WeightedRep/BonusTotal.
+    let freelancer_id = s.escrow.create_contract(
+        &s.client,
+        &dual,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&freelancer_id, &(100 * U));
+    s.escrow.release_milestone(&freelancer_id, &0);
+    s.escrow.issue_reputation(&freelancer_id, &5);
+    s.escrow.pay_bonus(&freelancer_id, &(10 * U));
+
+    // dual is the client here, producing Outcomes and ClientReputation.
+    let client_id = s.escrow.create_contract(
+        &dual,
+        &other_party,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&client_id, &(100 * U));
+    open_dispute_bonded(&s, &client_id, &dual);
+    s.escrow.resolve_dispute(&s.admin, &client_id, &2_500, &true);
+    s.escrow.rate_client(&client_id, &5);
+
+    let keys = [
+        DataKey::Reputation(dual.clone()),
+        DataKey::WeightedRep(dual.clone()),
+        DataKey::ClientReputation(dual.clone()),
+        DataKey::Outcomes(dual.clone()),
+        DataKey::BonusTotal(dual.clone()),
+    ];
+    s.env.ledger().set_sequence_number(QUIET);
+    for key in &keys {
+        assert!(persistent_ttl(&s, key) < PERSISTENT_TTL_THRESHOLD);
+    }
+
+    s.escrow.extend_reputation_ttl(&dual);
+
+    for key in &keys {
+        assert!(persistent_ttl(&s, key) >= PERSISTENT_TTL_THRESHOLD);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Paginated per-party escrow indexes
 // ---------------------------------------------------------------------------
