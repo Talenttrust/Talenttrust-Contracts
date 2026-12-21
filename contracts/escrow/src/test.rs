@@ -7338,6 +7338,13 @@ fn emergency_withdraw_boundary_and_funded_refund() {
         &vec![&s.env, 100 * U],
     );
     s.escrow.deposit_funds(&id, &(100 * U));
+    // Non-disputed emergency exits must not touch dispute-only storage keys.
+    let evidence_hash = BytesN::from_array(&s.env, &[4; 32]);
+    let evidence = vec![&s.env, (s.client.clone(), evidence_hash.clone(), 7u64)];
+    s.env.as_contract(&s.escrow.address, || {
+        s.env.storage().persistent().set(&DataKey::DisputeOpenedAt(id), &7u64);
+        s.env.storage().persistent().set(&DataKey::Evidence(id), &evidence);
+    });
     set_ts(&s.env, 10_000);
     s.escrow.set_paused(&s.admin, &true);
     assert_eq!(s.escrow.get_paused_at(), Some(10_000));
@@ -7357,6 +7364,11 @@ fn emergency_withdraw_boundary_and_funded_refund() {
     assert_eq!(c.funded_amount, c.released_amount);
     assert_eq!(s.token.balance(&s.escrow.address), 0);
     assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    s.env.as_contract(&s.escrow.address, || {
+        assert_eq!(s.env.storage().persistent().get::<_, u64>(&DataKey::DisputeOpenedAt(id)), Some(7));
+        assert!(s.env.storage().persistent().has(&DataKey::Evidence(id)));
+    });
+    assert_eq!(s.escrow.get_evidence(&id), evidence);
     assert_eq!(
         s.escrow.try_emergency_withdraw(&id, &s.client),
         Err(Ok(EscrowError::InvalidStatus))
@@ -7375,6 +7387,9 @@ fn emergency_withdraw_disputed_split_rounding() {
     );
     s.escrow.deposit_funds(&id, &1_000_001);
     open_dispute_bonded(&s, &id, &s.client);
+    let evidence_hash = BytesN::from_array(&s.env, &[8; 32]);
+    s.escrow.submit_evidence(&id, &s.client, &evidence_hash);
+    assert_eq!(s.escrow.get_evidence(&id).len(), 1);
     let bond = dispute_bond(1_000_001);
     let client_before = s.token.balance(&s.client);
     set_ts(&s.env, 1);
@@ -7388,6 +7403,11 @@ fn emergency_withdraw_disputed_split_rounding() {
     assert_eq!(s.token.balance(&s.escrow.address), 0);
     assert_eq!(s.escrow.get_dispute_bond(&id), None);
     assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+    assert!(s.escrow.get_evidence(&id).is_empty());
+    s.env.as_contract(&s.escrow.address, || {
+        assert!(!s.env.storage().persistent().has(&DataKey::DisputeOpenedAt(id)));
+        assert!(!s.env.storage().persistent().has(&DataKey::Evidence(id)));
+    });
 }
 
 #[test]
