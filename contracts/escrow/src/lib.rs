@@ -1986,7 +1986,19 @@ pub fn check_invariants(c: &EscrowContract) {
 
 #[contractimpl]
 impl Escrow {
-    /// One-time setup. Sets the admin that controls pausing and dispute resolution.
+    /// Atomically sets the admin at deploy time so no third party can front-run
+    /// initialization.
+    pub fn __constructor(env: Env, admin: Address) {
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::Paused, &false);
+        env.storage().instance().set(&DataKey::NextId, &1u64);
+        bump_instance(&env);
+        events::init(&env, &admin);
+    }
+
+    /// Legacy one-time setup kept in the ABI for compatibility. Returns
+    /// `AlreadyInitialized` whenever an admin is already set (always true after
+    /// `__constructor`).
     pub fn initialize(env: Env, admin: Address) -> Result<(), EscrowError> {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(EscrowError::AlreadyInitialized);

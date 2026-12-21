@@ -322,9 +322,8 @@ The wasm is written to `target/wasm32v1-none/release/escrow.wasm`.
 
 ```bash
 stellar contract deploy --wasm target/wasm32v1-none/release/escrow.wasm \
-  --source <key> --network testnet
-stellar contract invoke --id <CONTRACT_ID> --source <key> --network testnet \
-  -- initialize --admin <ADMIN_ADDRESS>
+  --source <key> --network testnet \
+  -- --admin <ADMIN_ADDRESS>
 ```
 
 ## License
