@@ -9447,6 +9447,7 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::Funders(_)
         | DataKey::FundBy(_)
         | DataKey::ChangeOrder(_)
+            | DataKey::ChangeOrderDue(_)
         | DataKey::MilestonePaid(_, _)
         | DataKey::Terms(_)
         | DataKey::MilestoneSpecs(_)
