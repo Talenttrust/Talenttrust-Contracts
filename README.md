@@ -31,9 +31,10 @@ Machine-readable details are in [deployments/testnet.json](deployments/testnet.j
 | `create_and_fund(client, freelancer, token, milestone_amounts) -> u64` | client | Validate, create and fully fund an escrow atomically (one signature, one escrow write; same validation as `create_contract`); emits `created` then `deposit` with the two-step payloads |
 | `create_contract_sequential(client, freelancer, token, milestone_amounts) -> u64` | client | Same as `create_contract`, but milestones must be released strictly in order (`OutOfOrder` (`28`) otherwise); emits `("seq", id) -> true` |
 | `create_stream(client, freelancer, token, amount, start, end) -> u64` | client | One-milestone escrow vesting linearly from `start` to `end` (`end - start >= 1 hour`, else `InvalidSchedule` (`50`)); funded with `deposit_funds`; milestone releases and `cancel_contract` return `InvalidStatus` |
+| `create_stream_with_cliff(client, freelancer, token, amount, start, cliff, end) -> u64` | client | Stream with no vesting before `cliff` (`start <= cliff < end`); from the cliff onward, vesting follows the linear `start..end` schedule. The usual minimum stream duration applies; invalid schedules return `InvalidSchedule` (`50`) |
 | `withdraw_vested(id) -> i128` | freelancer | Withdraw vested-but-unwithdrawn pay from a `Funded` stream; completes the escrow when fully vested. Emits `("stream_wd", id) -> amount` |
 | `stop_stream(id)` | client | Stop the stream: vested-but-unwithdrawn to the freelancer, unvested remainder refunded, escrow `Cancelled`. Emits `("stream_st", id) -> (to_freelancer, to_client)` |
-| `vested(id)`, `get_stream(id)` | - | Vested amount (`amount * (min(now, stop_or_end) - start) / (end - start)`, overflow-safe) and the `Stream { start, end, withdrawn, stopped_at }` schedule |
+| `vested(id)`, `get_stream(id)` | - | Vested amount (`amount * (min(now, stop_or_end) - start) / (end - start)`, overflow-safe; zero before an optional cliff) and the `Stream { start, end, withdrawn, stopped_at }` schedule |
 | `deposit_funds(id, amount)` | client | Transfer tokens into escrow (status must be `Created`, cannot exceed total) |
 | `deposit_from(id, funder, amount)` | funder | Any address funds the escrow (same checks as `deposit_funds`); contributions are tracked per funder (max 10, else `TooManyFunders` (`34`)) and refunds from `cancel_contract` / the client share of a dispute are split pro-rata among funders, rounding remainder to the largest funder. `deposit` event payload is `(funder, amount)` |
 | `withdraw_deposit(id, funder, amount)` | funder | Withdraw part or all of a funder's own contribution while the escrow is `Created` (not frozen, gated by `PAUSE_DEPOSIT`); rejects `amount <= 0` or above the funder's contribution with `InvalidAmount`, removes the funder at zero, reduces `funded_amount` and liability, and clears any pending settlement proposal. Emits `("wd_dep", id) -> (funder, amount, funded_amount)` |
@@ -85,7 +86,7 @@ Machine-readable details are in [deployments/testnet.json](deployments/testnet.j
 | `set_fee(fee_bps, treasury)` | admin | Protocol fee on freelancer-side payouts (releases, claims, the freelancer share of disputes/settlements), capped at `MAX_FEE_BPS = 500` (`FeeTooHigh` (`49`) above); each escrow snapshots the rate at creation, so later changes never apply to it. Refunds are fee-free. Emits `("fee_set",) -> (fee_bps, treasury)`; `ReleaseEvent.fee` reports the fee per release |
 | `get_fee_config()`, `get_escrow_fee(id)` | - | `(fee_bps, Option<treasury>)` and an escrow's snapshotted rate |
 | `set_token_allowed(token, allowed)` / `is_token_allowed(token)` | admin / - | Add or remove a settlement token from the allowlist (persistent `AllowedToken(Address)` with TTL extension; rejects the contract's own address with `InvalidParties`). Removing a token does not block settlement of existing escrows. Emits `("tok_allow",) -> (token, allowed)` |
-| `set_allowlist_enabled(enabled)` / `is_allowlist_enabled()` | admin / - | Opt-in toggle for token-allowlist enforcement (`false` by default). When enabled, all escrow creation paths (`create_contract`, `create_contract_with_review`, `create_contract_sequential`, `create_and_fund`, `create_stream`) reject unlisted tokens with `InvalidParties`. Emits `("allowlist",) -> enabled` |
+| `set_allowlist_enabled(enabled)` / `is_allowlist_enabled()` | admin / - | Opt-in toggle for token-allowlist enforcement (`false` by default). When enabled, all escrow creation paths (`create_contract`, `create_contract_with_review`, `create_contract_sequential`, `create_and_fund`, `create_stream`, `create_stream_with_cliff`) reject unlisted tokens with `InvalidParties`. Emits `("allowlist",) -> enabled` |
 | `set_pause_flags(caller, flags)` / `get_pause_flags()` | admin or Pauser / - | Granular pause bitmask: `PAUSE_CREATE = 1` (create/configure), `PAUSE_DEPOSIT = 2`, `PAUSE_RELEASE = 4` (releases, claims, bonuses, deliveries), `PAUSE_DISPUTE = 8`, `PAUSE_CANCEL = 16` (cancel, resign, settlement, expiry), `PAUSE_REPUTATION = 32` (ratings), `PAUSE_ALL = 63`; other bits return `InvalidAmount`. `set_paused(true)` sets `PAUSE_ALL`, `false` clears; `is_paused()` is true iff any flag is set. Emits `("pause",) -> flags` |
 | `grant_role(role, account)` / `revoke_role(role, account)` | admin | Grant or revoke a `Pauser` or `Resolver` role (`RoleUnchanged` (`33`) if no change); emits `("role_set", role) -> (account, true\|false)` |
 | `has_role(role, account)` | - | Role membership; the admin implicitly holds every role |
@@ -191,17 +192,22 @@ Bonus payments reuse the escrow's existing validation errors: a missing escrow `
 ### Stream escrows and disputes
 
 Stream escrows keep their own `Stream { start, end, withdrawn, stopped_at }`
-schedule, but every stream payout also updates the escrow-wide `released_amount`.
+schedule. `create_stream_with_cliff` stores its optional cliff separately, so it
+does not change the stored `Stream` layout. Before the cliff, vested value is
+zero; from the cliff onward it follows the original linear `start..end`
+schedule. Every stream payout also updates the escrow-wide `released_amount`.
 `withdraw_vested` and `stop_stream` therefore keep
-`funded_amount - released_amount` equal to the balance still held, which is
-exactly what dispute settlement splits.
+`funded_amount - released_amount` equal to the balance still held. For streams,
+dispute settlement applies its agreed basis-point split to vested-but-unwithdrawn
+funds; the remaining unvested balance is returned to the client.
 
 Implemented behaviour (covered by the stream dispute tests):
 
 - A dispute may be opened on a funded stream before or after any withdrawal.
 - `resolve_dispute` / `vote_resolution` split only the still-held balance at
-  0..=10 000 bps; pay already withdrawn is never paid twice, refunded again or
-  lost.
+  0..=10 000 bps; for streams, the split applies to the vested-but-unwithdrawn
+  balance and the unvested remainder is refunded to the client. Pay already
+  withdrawn is never paid twice, refunded again or lost.
 - `Stream.withdrawn` keeps recording only `withdraw_vested` payouts; resolution
   does not rewrite the schedule, and `stopped_at` stays `None`.
 - `withdraw_vested` and `stop_stream` return `InvalidStatus` while the escrow is
@@ -301,7 +307,7 @@ or the escrow is frozen. Stream escrows are rejected before any storage write.
 | 47 | `EmergencyExitNotAvailable` | `emergency_withdraw` while unpaused or before the pause delay elapsed |
 | 48 | `SettlementMismatch` | `accept_settlement` self-accept, without a proposal, with a different amount, or after `SETTLEMENT_VALID_SECS`; `accept_amendment` without a pending amendment or with a stale nonce |
 | 49 | `FeeTooHigh` | `set_fee` above `MAX_FEE_BPS` |
-| 50 | `InvalidSchedule` | `create_stream` with `start >= end` or a duration under 1 hour |
+| 50 | `InvalidSchedule` | `create_stream` with `start >= end` or a duration under 1 hour; `create_stream_with_cliff` also requires `start <= cliff < end` |
 
 Constants: `MIN_MILESTONE_AMOUNT = 1_000_000` (0.1 token at 7 decimals), `MIN_REPUTATION_VALUE = 10_000_000` (1 token at 7 decimals; ratings are weighted by the released amount and dust jobs cannot be rated — sybil resistance comes from this value threshold, not counterparty graph analysis, so clients who are also freelancers of the same counterparty are not blocked), `MAX_ESCROW_TOTAL = 10^18` stroops, `MAX_MILESTONES = 20`, `DISPUTE_TIMEOUT_SECS = 2_592_000` (30 days before anyone may settle a stalled dispute 50/50 through `resolve_expired_dispute`).
 Constants: `MIN_MILESTONE_AMOUNT = 1_000_000` (0.1 token at 7 decimals), `MIN_REPUTATION_VALUE = 10_000_000` (1 token at 7 decimals; ratings are weighted by the released amount and dust jobs cannot be rated in either direction — sybil resistance comes from this value threshold, not counterparty graph analysis, so clients who are also freelancers of the same counterparty are not blocked), `MAX_ESCROW_TOTAL = 10^18` stroops, `MAX_MILESTONES = 20`.
