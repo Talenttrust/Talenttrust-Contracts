@@ -171,14 +171,29 @@ Core lifecycle events are versioned and structured: escrow events use topics
 | deliver | `(1, "deliver", id)` | `DeliverEvent { index, delivery_hash }` | `deliver` |
 | bonus | `(1, "bonus", id)` | `BonusEvent { amount, cumulative }` | `pay_bonus` |
 | terms | `(1, "terms", id)` | `TermsEvent { terms_hash }` | `set_terms` |
+| adm_prop | `(1, "adm_prop")` | `AdminProposedEvent { current, new_admin }` | `propose_admin` |
+| adm_acc | `(1, "adm_acc")` | `AdminAcceptedEvent { old_admin, new_admin }` | `accept_admin` |
+| adm_cncl | `(1, "adm_cncl")` | `AdminCancelledEvent { pending }` | `cancel_admin_proposal` |
+| role_set | `(1, "role_set")` | `RoleSetEvent { role, account, member }` | `grant_role`, `revoke_role` |
+| pause | `(1, "pause")` | `PauseFlagsEvent { flags }` | `set_pause_flags` |
+| fee_set | `(1, "fee_set")` | `FeeSetEvent { fee_bps, treasury }` | `set_fee` |
+| fee_sched | `(1, "fee_sched")` | `FeeScheduledEvent { fee_bps, treasury, eta }` | `schedule_fee_change` |
+| fee_cncl | `(1, "fee_cncl")` | `FeeCancelledEvent { fee_bps, treasury }` | `cancel_fee_change` |
+| fee_exec | `(1, "fee_exec")` | `FeeExecutedEvent { fee_bps, treasury }` | `execute_fee_change` |
+| max_open | `(1, "max_open")` | `MaxOpenEscrowsEvent { max }` | `set_max_open_escrows` |
+| tok_allow | `(1, "tok_allow")` | `TokenAllowedEvent { token, allowed }` | `set_token_allowed` |
+| allowlist | `(1, "allowlist")` | `AllowlistEnabledEvent { enabled }` | `set_allowlist_enabled` |
+| panel | `(1, "panel")` | `PanelEvent { member_count, threshold }` | `set_panel` |
+| upg_sched | `(1, "upg_sched")` | `UpgradeScheduledEvent { wasm_hash, eta }` | `schedule_upgrade` |
+| upg_cncl | `(1, "upg_cncl")` | `UpgradeCancelledEvent { wasm_hash }` | `cancel_upgrade` |
+| upgraded | `(1, "upgraded")` | `UpgradedEvent { wasm_hash, new_version }` | `execute_upgrade` |
+| sweep | `(1, "sweep")` | `SweepEvent { token, to, surplus }` | `sweep_surplus` |
 
 Feature-specific events keep their `(symbol, id)` topics, e.g.:
 
 | Event | Topic | Data |
 | --- | --- | --- |
 | Panel vote recorded | `("voted", id)` | `(member, freelancer_bps)` |
-| Token allowlist entry | `("tok_allow",)` | `(token, allowed)` |
-| Token allowlist mode | `("allowlist",)` | `enabled` |
 
 Bonus payments reuse the escrow's existing validation errors: a missing escrow `id`, an escrow in a disallowed state (`Disputed`, `Cancelled`, `Resolved`), a non-positive `amount`, an unauthorized caller (client auth required), and the pause gate all return the corresponding contract error.
 
