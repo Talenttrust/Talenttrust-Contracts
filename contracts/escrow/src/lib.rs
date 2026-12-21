@@ -4380,16 +4380,15 @@ impl Escrow {
         Ok(migrated)
     }
 
-    /// Permissionless keep-alive: extends the escrow entry (versioned or legacy
-    /// key, or its receipt once compacted) and every per-escrow side entry that
-    /// exists to `PERSISTENT_TTL_EXTEND`. The caller pays the rent extension.
-    /// `ContractNotFound` if the escrow does not exist.
-    pub fn extend_escrow_ttl(env: Env, id: u64) -> Result<(), EscrowError> {
-        let mut found = extend_if_present(&env, &DataKey::ContractV(id));
-        found |= extend_if_present(&env, &DataKey::Contract(id));
-        found |= extend_if_present(&env, &DataKey::Receipt(id));
+    /// Extends one escrow's TTL (versioned or legacy key, or its receipt once
+    /// compacted) and every per-escrow side entry that exists to
+    /// `PERSISTENT_TTL_EXTEND`. Returns `true` if the escrow exists.
+    fn extend_one_escrow_ttl(env: &Env, id: u64) -> bool {
+        let mut found = extend_if_present(env, &DataKey::ContractV(id));
+        found |= extend_if_present(env, &DataKey::Contract(id));
+        found |= extend_if_present(env, &DataKey::Receipt(id));
         if !found {
-            return Err(EscrowError::ContractNotFound);
+            return false;
         }
         let keys = [
             DataKey::FundBy(id),
@@ -4420,18 +4419,49 @@ impl Escrow {
             DataKey::AmendNonce(id),
         ];
         for key in keys.iter() {
-            extend_if_present(&env, key);
+            extend_if_present(env, key);
         }
-        if let Ok(c) = load(&env, id) {
+        if let Ok(c) = load(env, id) {
             for i in 0..c.milestones.len() {
-                extend_if_present(&env, &DataKey::Submitted(id, i));
-                extend_if_present(&env, &DataKey::Delivery(id, i));
-                extend_if_present(&env, &DataKey::MilestonePaid(id, i));
-                extend_if_present(&env, &DataKey::MilestoneReclaimed(id, i));
+                extend_if_present(env, &DataKey::Submitted(id, i));
+                extend_if_present(env, &DataKey::Delivery(id, i));
+                extend_if_present(env, &DataKey::MilestonePaid(id, i));
+                extend_if_present(env, &DataKey::MilestoneReclaimed(id, i));
             }
+        }
+        true
+    }
+
+    /// Permissionless keep-alive: extends the escrow entry (versioned or legacy
+    /// key, or its receipt once compacted) and every per-escrow side entry that
+    /// exists to `PERSISTENT_TTL_EXTEND`. The caller pays the rent extension.
+    /// `ContractNotFound` if the escrow does not exist.
+    pub fn extend_escrow_ttl(env: Env, id: u64) -> Result<(), EscrowError> {
+        if !extend_one_escrow_ttl(&env, id) {
+            return Err(EscrowError::ContractNotFound);
         }
         bump_instance(&env);
         Ok(())
+    }
+
+    /// Permissionless keep-alive for many escrows in one call. Applies the same
+    /// extension as `extend_escrow_ttl` to each id, skips unknown ids instead of
+    /// failing, and returns how many escrows were extended. At most
+    /// `MAX_MIGRATE_BATCH` (50) ids per call (`InvalidAmount` otherwise).
+    pub fn extend_escrows_ttl(env: Env, ids: Vec<u64>) -> Result<u32, EscrowError> {
+        if ids.len() > MAX_MIGRATE_BATCH {
+            return Err(EscrowError::InvalidAmount);
+        }
+        let mut extended: u32 = 0;
+        for id in ids.iter() {
+            if extend_one_escrow_ttl(&env, id) {
+                extended += 1;
+            }
+        }
+        if extended > 0 {
+            bump_instance(&env);
+        }
+        Ok(extended)
     }
 
     /// Permissionless keep-alive for an address's reputation entries

@@ -136,6 +136,7 @@ Persistent entries are extended to `PERSISTENT_TTL_EXTEND` (~30 days of ledgers)
 | Function | Auth | Description |
 | --- | --- | --- |
 | `extend_escrow_ttl(id)` | anyone | Extend an escrow entry (or its receipt) and all of its existing side entries; `ContractNotFound` if missing |
+| `extend_escrows_ttl(ids)` | anyone | Extend up to `MAX_MIGRATE_BATCH` (50) escrows in one call; skips unknown ids and returns how many were extended (`InvalidAmount` above 50) |
 | `extend_reputation_ttl(addr)` | anyone | Extend an address's reputation, weighted reputation, client reputation, outcomes and bonus totals |
 
 ### Arithmetic
