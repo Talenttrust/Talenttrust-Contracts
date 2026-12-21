@@ -563,6 +563,15 @@ pub struct RatingRecord {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientRatingRecord {
+    pub client: Address,
+    pub rating: u32,
+    pub issued_at: u64,
+    pub voided: bool,
+}
+
+#[contracttype]
 #[derive(Clone)]
 enum DataKey {
     Admin,
@@ -583,6 +592,7 @@ enum DataKey {
     Team(u64),
     ClientReputation(Address),
     ClientRated(u64),
+    ClientRating(u64),
     Sequential(u64),
     WeightedRep(Address),
     RatingWeight(u64),
@@ -4270,6 +4280,22 @@ impl Escrow {
         env.storage()
             .persistent()
             .extend_ttl(&rated_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        let issued_at = env.ledger().timestamp();
+        let client_rating_record = ClientRatingRecord {
+            client: c.client.clone(),
+            rating,
+            issued_at,
+            voided: false,
+        };
+        let client_rating_key = DataKey::ClientRating(id);
+        env.storage()
+            .persistent()
+            .set(&client_rating_key, &client_rating_record);
+        env.storage().persistent().extend_ttl(
+            &client_rating_key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND,
+        );
         env.events()
             .publish((symbol_short!("rep_cli"), id), (c.client, rating));
         Ok(())
@@ -4339,6 +4365,55 @@ impl Escrow {
     /// - **Errors:** None.
     pub fn get_rating(env: Env, id: u64) -> Option<RatingRecord> {
         env.storage().persistent().get(&DataKey::Rating(id))
+    }
+
+    /// Governance can void fraudulent client ratings, reversing their effect and recording an audit trail.
+    pub fn void_client_rating(env: Env, id: u64, reason: Symbol) -> Result<(), EscrowError> {
+        require_admin(&env)?;
+        require_not_paused(&env, PAUSE_REPUTATION)?;
+
+        let client_rating_key = DataKey::ClientRating(id);
+        let mut record: ClientRatingRecord = env
+            .storage()
+            .persistent()
+            .get(&client_rating_key)
+            .ok_or(EscrowError::RatingNotFound)?;
+
+        if record.voided {
+            return Err(EscrowError::RatingAlreadyVoided);
+        }
+
+        let rep_key = DataKey::ClientReputation(record.client.clone());
+        let mut rep: Reputation = env.storage().persistent().get(&rep_key).unwrap_or_default();
+        rep.total_rating = rep.total_rating.saturating_sub(record.rating);
+        rep.completed_contracts = rep.completed_contracts.saturating_sub(1);
+        env.storage().persistent().set(&rep_key, &rep);
+        env.storage()
+            .persistent()
+            .extend_ttl(&rep_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+
+        record.voided = true;
+        env.storage()
+            .persistent()
+            .set(&client_rating_key, &record);
+        env.storage().persistent().extend_ttl(
+            &client_rating_key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND,
+        );
+
+        env.events().publish(
+            (symbol_short!("rep_cvoid"), id),
+            (record.client, record.rating, reason),
+        );
+        Ok(())
+    }
+
+    /// Returns the client rating record issued for escrow `id`, or `None` if no rating has been issued.
+    pub fn get_client_rating(env: Env, id: u64) -> Option<ClientRatingRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ClientRating(id))
     }
 
     /// Returns the full `EscrowContract` for `id`.
@@ -4415,6 +4490,7 @@ impl Escrow {
             DataKey::Rating(id),
             DataKey::RatingWeight(id),
             DataKey::ClientRated(id),
+            DataKey::ClientRating(id),
             DataKey::Stream(id),
             DataKey::Amendment(id),
             DataKey::AmendNonce(id),
@@ -4863,8 +4939,9 @@ impl Escrow {
             PERSISTENT_TTL_EXTEND,
         );
         // Reclaim every escrow-scoped side entry. Rating, rating weight,
-        // resignation and client-rating flags stay: their read paths
-        // (`get_rating`, `void_rating`, `was_resigned`) outlive compaction.
+        // resignation, client-rating flags and client-rating records stay: their
+        // read paths (`get_rating`, `void_rating`, `get_client_rating`,
+        // `void_client_rating`, `was_resigned`) outlive compaction.
         let side_keys = [
             DataKey::ContractV(id),
             DataKey::Contract(id),

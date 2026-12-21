@@ -9438,6 +9438,7 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::Team(_)
         | DataKey::ClientReputation(_)
         | DataKey::ClientRated(_)
+        | DataKey::ClientRating(_)
         | DataKey::Sequential(_)
         | DataKey::WeightedRep(_)
         | DataKey::RatingWeight(_)
@@ -9512,6 +9513,7 @@ fn golden_datakey_xdr_vectors() {
         ("DataKey::Team", DataKey::Team(1), "AAAAEAAAAAEAAAACAAAADwAAAARUZWFtAAAABQAAAAAAAAAB"),
         ("DataKey::ClientReputation", DataKey::ClientReputation(acc.clone()), "AAAAEAAAAAEAAAACAAAADwAAABBDbGllbnRSZXB1dGF0aW9uAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
         ("DataKey::ClientRated", DataKey::ClientRated(1), "AAAAEAAAAAEAAAACAAAADwAAAAtDbGllbnRSYXRlZAAAAAAFAAAAAAAAAAE="),
+        ("DataKey::ClientRating", DataKey::ClientRating(1), "AAAAEAAAAAEAAAACAAAADwAAAAxDbGllbnRSYXRpbmcAAAAFAAAAAAAAAAE="),
         ("DataKey::Sequential", DataKey::Sequential(1), "AAAAEAAAAAEAAAACAAAADwAAAApTZXF1ZW50aWFsAAAAAAAFAAAAAAAAAAE="),
         ("DataKey::WeightedRep", DataKey::WeightedRep(acc.clone()), "AAAAEAAAAAEAAAACAAAADwAAAAtXZWlnaHRlZFJlcAAAAAASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
         ("DataKey::RatingWeight", DataKey::RatingWeight(1), "AAAAEAAAAAEAAAACAAAADwAAAAxSYXRpbmdXZWlnaHQAAAAFAAAAAAAAAAE="),
@@ -9662,7 +9664,7 @@ fn golden_storage_types_xdr_vectors() {
     );
 
     let settlement = SettlementProposal {
-        proposer: client,
+        proposer: client.clone(),
         freelancer_amount: 120_000_000,
         created_at: 1_700_000_000,
     };
@@ -9727,6 +9729,18 @@ fn golden_storage_types_xdr_vectors() {
             voided: false,
         },
         "AAAAEQAAAAEAAAAEAAAADwAAAApmcmVlbGFuY2VyAAAAAAASAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAAlpc3N1ZWRfYXQAAAAAAAAFAAAAAGVT8QAAAAAPAAAABnJhdGluZwAAAAAAAwAAAAUAAAAPAAAABnZvaWRlZAAAAAAAAAAAAAA=",
+    );
+
+    assert_golden_xdr(
+        &env,
+        "ClientRatingRecord",
+        ClientRatingRecord {
+            client: client.clone(),
+            rating: 5,
+            issued_at: 1_700_000_000,
+            voided: false,
+        },
+        "AAAAEQAAAAEAAAAEAAAADwAAAAZjbGllbnQAAAAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAAlpc3N1ZWRfYXQAAAAAAAAFAAAAAGVT8QAAAAAPAAAABnJhdGluZwAAAAAAAwAAAAUAAAAPAAAABnZvaWRlZAAAAAAAAAAAAAA=",
     );
 
     for (name, status, expected) in [
@@ -11355,4 +11369,117 @@ fn stream_withdraw_and_stop_rejected_while_disputed() {
         s.escrow.get_liability(&s.token.address),
         amount + dispute_bond(amount)
     );
+}
+
+#[test]
+fn client_rating_void_restores_reputation() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 150 * U],
+    );
+    s.escrow.deposit_funds(&id, &(150 * U));
+    s.escrow.release_milestone(&id, &0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Completed);
+
+    // Baseline: client has no reputation yet.
+    let rep0 = s.escrow.get_client_reputation(&s.client);
+    assert_eq!(rep0.completed_contracts, 0);
+    assert_eq!(rep0.total_rating, 0);
+
+    // Freelancer rates client with 4.
+    s.escrow.rate_client(&id, &4);
+    let rep1 = s.escrow.get_client_reputation(&s.client);
+    assert_eq!(rep1.completed_contracts, 1);
+    assert_eq!(rep1.total_rating, 4);
+
+    // Record is stored and not voided.
+    let rec = s.escrow.get_client_rating(&id).expect("record must exist");
+    assert_eq!(rec.client, s.client);
+    assert_eq!(rec.rating, 4);
+    assert!(!rec.voided);
+
+    // Admin voids the rating.
+    let reason = symbol_short!("fraud");
+    s.escrow.void_client_rating(&id, &reason);
+
+    // Reputation is restored.
+    let rep2 = s.escrow.get_client_reputation(&s.client);
+    assert_eq!(rep2.completed_contracts, 0);
+    assert_eq!(rep2.total_rating, 0);
+
+    // Record is marked voided.
+    let rec_voided = s.escrow.get_client_rating(&id).expect("record must exist");
+    assert!(rec_voided.voided);
+}
+
+#[test]
+fn client_rating_void_double_void_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 150 * U],
+    );
+    s.escrow.deposit_funds(&id, &(150 * U));
+    s.escrow.release_milestone(&id, &0);
+    s.escrow.rate_client(&id, &3);
+
+    let reason = symbol_short!("fraud");
+    s.escrow.void_client_rating(&id, &reason);
+
+    // Second void must be rejected.
+    assert_eq!(
+        s.escrow.try_void_client_rating(&id, &reason),
+        Err(Ok(EscrowError::RatingAlreadyVoided))
+    );
+}
+
+#[test]
+fn client_rating_void_unrated_escrow_fails() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    assert_eq!(s.escrow.get_client_rating(&id), None);
+    assert_eq!(
+        s.escrow.try_void_client_rating(&id, &symbol_short!("fraud")),
+        Err(Ok(EscrowError::RatingNotFound))
+    );
+}
+
+#[test]
+fn client_rating_void_non_admin_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 150 * U],
+    );
+    s.escrow.deposit_funds(&id, &(150 * U));
+    s.escrow.release_milestone(&id, &0);
+    s.escrow.rate_client(&id, &5);
+
+    let non_admin = Address::generate(&s.env);
+    // Non-admin must be rejected.
+    s.env.mock_auths(&[MockAuth {
+        address: &non_admin,
+        invoke: &MockAuthInvoke {
+            contract: &s.escrow.address,
+            fn_name: "void_client_rating",
+            args: (&id, &symbol_short!("x")).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(s
+        .escrow
+        .try_void_client_rating(&id, &symbol_short!("x"))
+        .is_err());
 }

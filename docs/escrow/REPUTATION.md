@@ -16,10 +16,29 @@ After an escrow reaches `Completed` or `Resolved`, the freelancer may call `rate
 - rejects ratings outside `1..=5` (`InvalidRating`)
 - rejects escrows below `MIN_REPUTATION_VALUE` (`BelowReputationThreshold`)
 
-Successful issuance increments the client's `Reputation { completed_contracts, total_rating }` and emits `("rep_cli", id) -> (client, rating)`.
-- **Freelancer ratings (`issue_reputation`)**: After an escrow reaches `Completed` or `Resolved`, the client may rate the freelancer (`1..=5`) once per contract, provided the released amount meets `MIN_REPUTATION_VALUE` (`10_000_000`, i.e. 1 token unit at 7 decimals).
-- **Client ratings (`rate_client`)**: After an escrow reaches `Completed` or `Resolved`, the freelancer may rate the client (`1..=5`) once per contract.
-- **Rating voiding (`void_rating`)**: The contract admin may void a fraudulent freelancer rating, reversing its effect on both unweighted `Reputation` and `WeightedReputation` while leaving an on-chain audit trail.
+Successful issuance increments the client's `Reputation { completed_contracts, total_rating }`, stores a `ClientRatingRecord` under `DataKey::ClientRating(id)`, and emits `("rep_cli", id) -> (client, rating)`.
+
+### Voiding Client Ratings (`void_client_rating`)
+
+The contract admin may call `void_client_rating(env, id, reason)` to reverse a fraudulent client rating:
+
+1. **Admin authorization**: Requires admin via `require_admin(&env)` (`Unauthorized` / `NotInitialized`).
+2. **Pause check**: Fails with `Paused` if `PAUSE_REPUTATION` is active.
+3. **Record lookup**: Loads `DataKey::ClientRating(id)`, failing with `RatingNotFound` if absent.
+4. **Idempotency**: Fails with `RatingAlreadyVoided` if `record.voided` is already `true`.
+5. **Reversal**: Subtracts `record.rating` from `ClientReputation.total_rating` and `1` from `ClientReputation.completed_contracts` using saturating subtraction.
+6. **Audit trail**: Marks `record.voided = true` and emits `("rep_cvoid", id) -> (client, rating, reason)`.
+
+### `ClientRatingRecord`
+
+Stored under `DataKey::ClientRating(id)`:
+
+- `client: Address` — the client who was rated
+- `rating: u32` — the rating value (`1..=5`)
+- `issued_at: u64` — ledger timestamp when issued
+- `voided: bool` — set to `true` by `void_client_rating`
+
+This record survives compaction (it is not removed in `compact_escrow`) so voiding remains possible after the escrow data is reclaimed.
 
 ## Data Structures
 
@@ -34,7 +53,6 @@ Stored under `DataKey::Reputation(freelancer)` and `DataKey::ClientReputation(cl
 
 Stored under `DataKey::WeightedRep(freelancer)`:
 
-- client ratings: success, authorization, duplicates, rating bounds, status gating, pause gate, dust rejection (`BelowReputationThreshold`) and the exact-threshold boundary
 - `weighted_rating_sum: i128` — sum of `released_amount * rating`
 - `weight_total: i128` — sum of `released_amount`
 - `rated_contracts: u32` — count of value-weighted rated contracts
