@@ -5144,6 +5144,36 @@ fn change_order_rejected_while_disputed_or_too_small() {
     );
 }
 
+#[test]
+fn change_order_clears_pending_proposals() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(200 * U));
+
+    s.escrow.propose_settlement(&id, &s.client, &(100 * U));
+    s.escrow
+        .propose_amendment(&id, &s.client, &vec![&s.env, 80 * U, 120 * U]);
+    assert!(s.escrow.get_settlement(&id).is_some());
+    assert!(s.escrow.get_amendment(&id).is_some());
+
+    // Rejected change orders leave pending proposals untouched.
+    s.escrow.propose_change_order(&id, &vec![&s.env, 50 * U]);
+    s.escrow.reject_change_order(&id);
+    assert!(s.escrow.get_settlement(&id).is_some());
+    assert!(s.escrow.get_amendment(&id).is_some());
+
+    // Accepted change orders clear both stale settlement and amendment proposals.
+    s.escrow.propose_change_order(&id, &vec![&s.env, 50 * U]);
+    s.escrow.accept_change_order(&id);
+    assert_eq!(s.escrow.get_settlement(&id), None);
+    assert_eq!(s.escrow.get_amendment(&id), None);
+}
+
 // ---------------------------------------------------------------------------
 // Partial milestone releases
 // ---------------------------------------------------------------------------

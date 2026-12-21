@@ -3573,6 +3573,8 @@ impl Escrow {
         // only Created / Funded / Completed may return to Created.
         c.status = ContractStatus::Created;
         env.storage().persistent().remove(&key);
+        clear_settlement(&env, id);
+        env.storage().persistent().remove(&DataKey::Amendment(id));
         // No longer terminal: drop the close timestamp and open a fresh funding window.
         env.storage().persistent().remove(&DataKey::ClosedAt(id));
         let fund_by = env
