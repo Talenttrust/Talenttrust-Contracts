@@ -7481,6 +7481,89 @@ fn emergency_withdraw_pays_submitted_work_and_keeps_balances_consistent() {
     assert_eq!(s.token.balance(&s.client), 1_000 * U - 100 * U);
 }
 
+#[test]
+fn emergency_withdraw_cancelled_pays_committed_and_preserves_open_count() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    s.escrow.submit_milestone(&id, &0);
+
+    // Keep a second open escrow for the same client to verify OpenCount is not decremented twice.
+    let other = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 50 * U],
+    );
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 2);
+
+    // Client cancels: 200 * U refunded, 100 * U stays committed for submitted milestone 0.
+    s.escrow.cancel_contract(&id);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 100 * U);
+
+    // Prolonged pause (30 days / EMERGENCY_EXIT_DELAY_SECS) blocks claim_milestone.
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, EMERGENCY_EXIT_DELAY_SECS);
+
+    // Freelancer recovers the committed funds via emergency_withdraw.
+    s.escrow.emergency_withdraw(&id, &s.freelancer);
+
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_contract(&other).status, ContractStatus::Created);
+
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Cancelled);
+    assert_eq!(c.released_amount, 100 * U);
+    assert_eq!(c.funded_amount, 100 * U);
+    assert_eq!(c.refunded_amount, 200 * U);
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &0),
+        MilestoneStatus::Released
+    );
+    assert_eq!(s.escrow.get_submitted_at(&id, &0), None);
+
+    // A second emergency exit now that nothing is held must fail.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.freelancer),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
+fn emergency_withdraw_cancelled_nothing_held_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.cancel_contract(&id);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, EMERGENCY_EXIT_DELAY_SECS);
+
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.freelancer),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Freelancer resignation
 // ---------------------------------------------------------------------------

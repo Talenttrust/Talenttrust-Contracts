@@ -2263,13 +2263,16 @@ impl Escrow {
     /// Emergency exit after a prolonged pause: once the contract has been
     /// paused continuously for `EMERGENCY_EXIT_DELAY_SECS`, the client or the
     /// freelancer can unwind a `Created` / `Funded` / `Disputed` escrow at its
-    /// last agreed state. Unreleased funds return to the client (pro-rata to
-    /// funders), except funds backing milestones the freelancer already
-    /// submitted, which go to the freelancer; a `Disputed` escrow is split
-    /// 50/50 with the rounding remainder to the client, and any dispute bond
-    /// returns to its opener. The escrow ends `Cancelled`. Deliberately works
-    /// while paused (and while frozen): it is the guaranteed way out. Note the
-    /// admin can delay it by toggling the pause, which restarts the clock.
+    /// last agreed state, or collect committed funds still held in a `Cancelled`
+    /// escrow (`funded_amount > released_amount`). Unreleased funds return to
+    /// the client (pro-rata to funders), except funds backing milestones the
+    /// freelancer already submitted, which go to the freelancer; a `Disputed`
+    /// escrow is split 50/50 with the rounding remainder to the client, and any
+    /// dispute bond returns to its opener. Non-cancelled escrows end `Cancelled`
+    /// and record their close time; already-`Cancelled` escrows keep their
+    /// original close state without decrementing `OpenCount` again. Deliberately
+    /// works while paused (and while frozen): it is the guaranteed way out. Note
+    /// the admin can delay it by toggling the pause, which restarts the clock.
     /// Emits `("emerg", id) -> (to_client, to_freelancer)`.
     pub fn emergency_withdraw(env: Env, id: u64, caller: Address) -> Result<(), EscrowError> {
         caller.require_auth();
@@ -2290,9 +2293,13 @@ impl Escrow {
         if !available {
             return Err(EscrowError::EmergencyExitNotAvailable);
         }
+        let already_cancelled = c.status == ContractStatus::Cancelled;
         if !matches!(
             c.status,
-            ContractStatus::Created | ContractStatus::Funded | ContractStatus::Disputed
+            ContractStatus::Created
+                | ContractStatus::Funded
+                | ContractStatus::Disputed
+                | ContractStatus::Cancelled
         ) {
             return Err(EscrowError::InvalidStatus);
         }
@@ -2300,6 +2307,9 @@ impl Escrow {
             .funded_amount
             .checked_sub(c.released_amount)
             .ok_or(EscrowError::ArithmeticOverflow)?;
+        if already_cancelled && held <= 0 {
+            return Err(EscrowError::InvalidStatus);
+        }
         let to_freelancer = if c.status == ContractStatus::Disputed {
             held / 2
         } else {
@@ -2325,12 +2335,17 @@ impl Escrow {
             .released_amount
             .checked_add(to_freelancer)
             .ok_or(EscrowError::ArithmeticOverflow)?;
-        c.refunded_amount = to_client;
+        c.refunded_amount = c
+            .refunded_amount
+            .checked_add(to_client)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
         c.funded_amount = c.released_amount;
-        // Dedicated emergency edge (outside the normal lifecycle machine):
-        // Created / Funded / Disputed -> Cancelled.
-        c.status = ContractStatus::Cancelled;
-        record_closed_at(&env, &c);
+        if !already_cancelled {
+            // Dedicated emergency edge (outside the normal lifecycle machine):
+            // Created / Funded / Disputed -> Cancelled.
+            c.status = ContractStatus::Cancelled;
+            record_closed_at(&env, &c);
+        }
         sub_liability(&env, &c.token, held)?;
         // Return any dispute bond to whoever posted it.
         let bond_key = DataKey::DisputeBond(id);
