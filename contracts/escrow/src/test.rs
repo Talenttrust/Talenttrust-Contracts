@@ -7263,6 +7263,16 @@ fn resolve_expired_dispute_splits_evenly_and_returns_bond() {
     assert_eq!(r.bond, 8 * U);
     assert_eq!(r.status, ContractStatus::Resolved);
 
+    // Timeout marker distinguishes this split from an adjudicated resolution.
+    let t: DisputeTimeoutEvent = last_escrow_event(&s, "dsp_tmo", id).unwrap();
+    assert_eq!(
+        t,
+        DisputeTimeoutEvent {
+            opened_at: 0,
+            split_bps: DISPUTE_TIMEOUT_SPLIT_BPS,
+        }
+    );
+
     assert_eq!(s.token.balance(&s.freelancer), freelancer_before + 208 * U);
     assert_eq!(s.token.balance(&s.client), client_before + 200 * U);
     assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Resolved);
@@ -7280,6 +7290,32 @@ fn resolve_expired_dispute_splits_evenly_and_returns_bond() {
     assert_eq!(co.disputes_opened, 0);
     assert_eq!(co.disputes_won, 0);
     assert_eq!(co.disputes_lost, 0);
+}
+
+#[test]
+fn expired_dispute_marker_only_emitted_on_timeout() {
+    let s = setup();
+    // Admin adjudication emits no timeout marker.
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+    s.escrow.resolve_dispute(&s.admin, &id, &5_000, &true);
+    assert_eq!(count_escrow_events(&s, "dsp_tmo"), 0);
+
+    // Panel settlement emits no timeout marker either.
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    s.escrow.set_panel(&vec![&s.env, m1.clone(), m2.clone()], &2);
+    let id2 = disputed_high_value_escrow(&s, PANEL_THRESHOLD_AMOUNT);
+    s.escrow.vote_resolution(&m1, &id2, &5_000);
+    s.escrow.vote_resolution(&m2, &id2, &5_000);
+    assert_eq!(s.escrow.get_contract(&id2).status, ContractStatus::Resolved);
+    assert_eq!(count_escrow_events(&s, "dsp_tmo"), 0);
 }
 
 #[test]
@@ -7624,6 +7660,64 @@ fn resign_emits_event_and_is_not_a_client_cancellation() {
     );
     s.escrow.set_paused(&s.admin, &true);
     assert_eq!(s.escrow.try_resign(&id2), Err(Ok(EscrowError::Paused)));
+}
+
+#[test]
+fn resign_stream_at_half_vesting_pays_vested_and_refunds_rest() {
+    let s = setup();
+    s.escrow.set_max_open_escrows(&1);
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &0,
+        &10_000,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 5_000);
+
+    s.escrow.resign(&id);
+
+    assert_eq!(s.token.balance(&s.freelancer), 50 * U);
+    assert_eq!(s.token.balance(&s.client), 950 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+    assert!(s.escrow.was_resigned(&id));
+    let stream = s.escrow.get_stream(&id);
+    assert_eq!(stream.stopped_at, Some(5_000));
+    assert_eq!(stream.withdrawn, 50 * U);
+    check_invariants(&s.escrow.get_contract(&id));
+}
+
+#[test]
+fn resign_stream_after_withdrawal_pays_only_unwithdrawn_vested() {
+    let s = setup();
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &0,
+        &10_000,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 2_500);
+    assert_eq!(s.escrow.withdraw_vested(&id), 25 * U);
+    at_time(&s.env, 5_000);
+
+    s.escrow.resign(&id);
+
+    // Vested half is 50: 25 already withdrawn, the remaining 25 paid on resign.
+    assert_eq!(s.token.balance(&s.freelancer), 50 * U);
+    assert_eq!(s.token.balance(&s.client), 950 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    let stream = s.escrow.get_stream(&id);
+    assert_eq!(stream.stopped_at, Some(5_000));
+    assert_eq!(stream.withdrawn, 50 * U);
 }
 
 // ---------------------------------------------------------------------------
