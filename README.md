@@ -60,6 +60,11 @@ Machine-readable details are in [deployments/testnet.json](deployments/testnet.j
 | `reject_change_order(id)` / `get_change_order(id)` | freelancer / - | Drop / read the pending proposal (`ChangeOrderNotFound` (`37`) if none); rejection is gated by `PAUSE_CREATE` (`Paused`) and the per-escrow freeze (`EscrowFrozen`) |
 | `set_terms(id, terms_hash, milestone_hashes)` | client | Commit a 32-byte terms hash and 0 or one spec hash per milestone (`InvalidMetadata` (`38`) otherwise); only while `Created` with nothing deposited (frozen afterwards, `InvalidStatus`); emits `(1, "terms", id) -> TermsEvent { terms_hash }` |
 | `deliver(id, index, delivery_hash)` | freelancer | Record/overwrite a milestone's delivery hash until it is released; emits `(1, "deliver", id) -> DeliverEvent { index, delivery_hash }` |
+| `set_milestone_due(id, dates)` | client | Commit 0 or one strictly increasing ledger-timestamp due date per milestone (`InvalidMetadata` (`38`) otherwise) while `Created` with nothing deposited (`InvalidStatus` (`10`) otherwise); gated by `PAUSE_CREATE` and the freeze; emits `("m_due", id) -> dates` |
+| `get_milestone_due(id, index)` | - | Due date agreed for a milestone, if any |
+| `reclaim_overdue(id, index)` | client | Refund the unpaid amount of a milestone whose due date passed (`NotExpired` (`36`) at or before it) and was never submitted (`InvalidStatus` (`10`)); clears the milestone from totals and cancels the escrow when nothing remains outstanding. Gated by `PAUSE_CANCEL` and the freeze; emits `("reclaim", id) -> (index, refund)` |
+| `submit_evidence(id, caller, evidence_hash)` | client or freelancer | Submit a 32-byte dispute evidence hash on a `Disputed` escrow, at most `MAX_EVIDENCE_PER_PARTY` (`5`) per party (`InvalidAmount` (`8`) beyond); gated by `PAUSE_DISPUTE` and the freeze; emits `(1, "evidence", id) -> EvidenceEvent { submitter, evidence_hash, submitted_at }` |
+| `get_evidence(id)` | - | Submitted `(submitter, hash, submitted_at)` evidence entries in submission order (cleared on settlement) |
 | `expire_unfunded(id)` | anyone | After the 14-day funding window (`FUNDING_WINDOW_SECS`), cancel an escrow still `Created` with nothing released and refund any partial deposit to its funders; emits `("expired", id) -> refund`. `NotExpired` (`36`) before the deadline |
 | `cancel_contract(id)` | client | Refund unreleased funds and close (increments `cancellations` if funds held); funds backing submitted milestones stay in escrow for the freelancer to claim |
 | `propose_settlement(id, proposer, freelancer_amount)` / `withdraw_settlement(id, proposer)` | client or freelancer | Propose (or withdraw, including after expiry) a split of the held balance (`0..=funded-released`, else `InvalidAmount`) on a `Created`/`Funded`/`Disputed` escrow; proposals expire after `SETTLEMENT_VALID_SECS` (7 days), any later deposit or release invalidates them, and re-proposing replaces any earlier (including expired) proposal. Emits `("settle_p", id) -> (proposer, freelancer_amount)` |
@@ -248,6 +253,51 @@ gated by `PAUSE_CREATE` and the per-escrow freeze (`EscrowFrozen`), so a pending
 proposal cannot be created, accepted or withdrawn while the operation is paused
 or the escrow is frozen. Stream escrows are rejected before any storage write.
 
+### Milestone due dates and overdue reclaim
+
+`set_milestone_due(id, dates)` (client-only) commits optional per-milestone due
+dates as ledger timestamps. `dates` is either empty (clearing any deadlines) or
+exactly one strictly increasing date per milestone, otherwise `InvalidMetadata`
+(`38`). It may only be called while the escrow is `Created` with nothing
+deposited; any other status returns `InvalidStatus` (`10`). Gated by
+`PAUSE_CREATE` (`Paused`) and the per-escrow freeze (`EscrowFrozen`). It extends
+the persistent storage TTL and emits `("m_due", id) -> dates`.
+
+`get_milestone_due(id, index) -> Option<u64>` returns the agreed due date for a
+milestone, or `None` when none was set.
+
+`reclaim_overdue(id, index)` (client-only) reclaims a milestone whose agreed due
+date has passed strictly (`now > due`; at or before the due date it returns
+`NotExpired` (`36`)) and that the freelancer never submitted. The unpaid amount
+is refunded to the escrow's funders and removed from `total_amount` and
+`funded_amount`; a partially paid milestone refunds only the unpaid portion, and
+the refund is clamped to the escrow's held balance. Submitted work can never be
+reclaimed (`InvalidStatus` (`10`)), as can a stream escrow or an escrow outside
+`Created`/`Funded`; a milestone with no due date returns `InvalidMetadata`
+(`38`), a released or already reclaimed milestone returns
+`MilestoneAlreadyReleased` (`12`), and an unknown index returns
+`MilestoneNotFound` (`11`). Once no milestone remains outstanding, the escrow is
+closed as `Cancelled` (refunding any leftover held balance). Gated by
+`PAUSE_CANCEL` (`Paused`) and the per-escrow freeze (`EscrowFrozen`). Emits
+`("reclaim", id) -> (index, refund)`.
+
+### Dispute evidence
+
+`submit_evidence(id, caller, evidence_hash)` lets either party (`client` or
+`freelancer`) to a `Disputed` escrow record a 32-byte evidence hash (e.g. of a
+file stored off-chain). Only the two parties may call it; any other caller gets
+`Unauthorized` (`3`), and a non-`Disputed` escrow returns `InvalidStatus`
+(`10`). Each party may submit at most `MAX_EVIDENCE_PER_PARTY` (`5`) hashes;
+further submissions return `InvalidAmount` (`8`). Gated by `PAUSE_DISPUTE`
+(`Paused`) and the per-escrow freeze (`EscrowFrozen`). Each submission extends
+the evidence entry's persistent TTL and emits
+`(1, "evidence", id) -> EvidenceEvent { submitter, evidence_hash, submitted_at }`.
+Evidence is cleared when the dispute is settled.
+
+`get_evidence(id) -> Vec<(Address, BytesN<32>, u64)>` returns submitted
+`(submitter, hash, submitted_at)` entries in submission order; it is empty when
+none was submitted or the evidence was cleared on settlement.
+
 ## Error catalog
 
 | Code | Variant | Raised by |
@@ -259,9 +309,9 @@ or the escrow is frozen. Stream escrows are rejected before any storage write.
 | 5 | `ContractNotFound` | any function with an unknown escrow id |
 | 6 | `InvalidParties` | `create_contract` — client, freelancer or token equals the contract address, or client == freelancer; `set_payout_address` |
 | 7 | `InvalidMilestones` | `create_contract` — zero milestones or more than 20 |
-| 8 | `InvalidAmount` | non-positive amounts; `create_contract` total > `MAX_ESCROW_TOTAL` |
+| 8 | `InvalidAmount` | non-positive amounts; `create_contract` total > `MAX_ESCROW_TOTAL`; `submit_evidence` beyond `MAX_EVIDENCE_PER_PARTY` |
 | 9 | `OverFunded` | `deposit_funds` — would exceed the escrow total |
-| 10 | `InvalidStatus` | operation not allowed in the current status; also used when a client already holds the configured maximum number of open escrows, and for change orders on stream escrows |
+| 10 | `InvalidStatus` | operation not allowed in the current status; also used when a client already holds the configured maximum number of open escrows, for change orders on stream escrows, for `set_milestone_due` outside `Created`/unfunded, for `reclaim_overdue` on submitted work, stream or non-`Created`/`Funded` escrows, and for `submit_evidence` on a non-`Disputed` escrow |
 | 11 | `MilestoneNotFound` | `release_milestone` |
 | 12 | `MilestoneAlreadyReleased` | `release_milestone` |
 | 13 | `InsufficientFunds` | `release_milestone` — not enough deposited yet |
@@ -287,9 +337,9 @@ or the escrow is frozen. Stream escrows are rejected before any storage write.
 | 33 | `RoleUnchanged` | `grant_role` on an existing member / `revoke_role` on a non-member |
 | 34 | `TooManyFunders` | `deposit_funds` / `deposit_from` by an 11th distinct funder |
 | 35 | `FundingExpired` | deposit into a `Created` escrow after its funding deadline |
-| 36 | `NotExpired` | `expire_unfunded` at or before the funding deadline; `resolve_expired_dispute` before the dispute timeout |
+| 36 | `NotExpired` | `expire_unfunded` at or before the funding deadline; `resolve_expired_dispute` before the dispute timeout; `reclaim_overdue` at or before the milestone due date |
 | 37 | `ChangeOrderNotFound` | `accept_change_order` / `reject_change_order` without a pending proposal |
-| 38 | `InvalidMetadata` | `set_terms` — milestone hash count is neither 0 nor the milestone count |
+| 38 | `InvalidMetadata` | `set_terms` — milestone hash count is neither 0 nor the milestone count; `set_milestone_due` — date count is neither 0 nor the milestone count or dates are not strictly increasing; `reclaim_overdue` — milestone has no due date |
 | 39 | `NoPendingUpgrade` | `cancel_upgrade` / `execute_upgrade` with nothing scheduled |
 | 40 | `UpgradeNotReady` | `execute_upgrade` before the scheduled `eta` |
 | 41 | `InvalidReviewWindow` | `create_contract_with_review` outside 1 hour..30 days |
