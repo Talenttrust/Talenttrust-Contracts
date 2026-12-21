@@ -1542,8 +1542,10 @@ fn stream_vested(env: &Env, c: &EscrowContract, stream: &Stream) -> i128 {
 }
 
 /// Validates amended milestone amounts against the escrow: same count,
-/// released milestones unchanged, unreleased ones >= `MIN_MILESTONE_AMOUNT`
-/// and >= what was already paid on them. Returns the new total.
+/// released and reclaimed milestones unchanged, unreleased ones >=
+/// `MIN_MILESTONE_AMOUNT` and >= what was already paid on them. Reclaimed
+/// milestones contribute only their paid amount because reclaim_overdue has
+/// already removed their unpaid portion from `total_amount`.
 fn check_amendment(env: &Env, c: &EscrowContract, new_amounts: &Vec<i128>) -> Result<i128, EscrowError> {
     if new_amounts.len() != c.milestones.len() {
         return Err(EscrowError::InvalidMilestones);
@@ -1552,10 +1554,19 @@ fn check_amendment(env: &Env, c: &EscrowContract, new_amounts: &Vec<i128>) -> Re
     for (i, m) in c.milestones.iter().enumerate() {
         let index = i as u32;
         let amount = new_amounts.get(index).unwrap();
-        if m.released {
+        if m.released || is_reclaimed(env, c.id, index) {
             if amount != m.amount {
                 return Err(EscrowError::MilestoneAlreadyReleased);
             }
+            let counted_amount = if is_reclaimed(env, c.id, index) {
+                milestone_paid(env, c.id, index)
+            } else {
+                amount
+            };
+            total = total
+                .checked_add(counted_amount)
+                .ok_or(EscrowError::ArithmeticOverflow)?;
+            continue;
         } else {
             if amount <= 0 {
                 return Err(EscrowError::InvalidAmount);
