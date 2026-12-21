@@ -787,13 +787,13 @@ fn escrow_exists(env: &Env, id: u64) -> bool {
         || env.storage().persistent().has(&DataKey::Contract(id))
 }
 
-fn summarize(c: &EscrowContract) -> Result<EscrowSummary, EscrowError> {
+fn summarize(env: &Env, c: &EscrowContract) -> Result<EscrowSummary, EscrowError> {
     let mut milestones_released = 0u32;
     let mut next_unreleased: Option<u32> = None;
     for (i, m) in c.milestones.iter().enumerate() {
         if m.released {
             milestones_released += 1;
-        } else if next_unreleased.is_none() {
+        } else if next_unreleased.is_none() && !is_reclaimed(env, c.id, i as u32) {
             next_unreleased = Some(i as u32);
         }
     }
@@ -1560,11 +1560,12 @@ fn is_sequential(env: &Env, id: u64) -> bool {
         .unwrap_or(false)
 }
 
-fn first_unreleased(c: &EscrowContract) -> Option<u32> {
+fn first_unreleased(env: &Env, c: &EscrowContract) -> Option<u32> {
     c.milestones
         .iter()
-        .position(|m| !m.released)
-        .map(|i| i as u32)
+        .enumerate()
+        .find(|(i, m)| !m.released && !is_reclaimed(env, c.id, *i as u32))
+        .map(|(i, _)| i as u32)
 }
 
 /// Overflow-safe `round(sum * 100 / total)`; `None` when `total <= 0`.
@@ -2609,7 +2610,7 @@ impl Escrow {
     /// released (works for both sequential and non-sequential escrows).
     pub fn next_releasable(env: Env, id: u64) -> Result<Option<u32>, EscrowError> {
         let c = load(&env, id)?;
-        Ok(first_unreleased(&c))
+        Ok(first_unreleased(&env, &c))
     }
 
     /// Freelancer configures fixed basis-point shares for a team of up to five
@@ -2839,7 +2840,7 @@ impl Escrow {
         // After a cancel the order no longer applies: submitted work stays claimable.
         if c.status == ContractStatus::Funded
             && is_sequential(&env, id)
-            && first_unreleased(&c) != Some(index)
+            && first_unreleased(&env, &c) != Some(index)
         {
             return Err(EscrowError::OutOfOrder);
         }
@@ -2933,7 +2934,7 @@ impl Escrow {
         if m.released || is_reclaimed(&env, id, index) {
             return Err(EscrowError::MilestoneAlreadyReleased);
         }
-        if is_sequential(&env, id) && first_unreleased(&c) != Some(index) {
+        if is_sequential(&env, id) && first_unreleased(&env, &c) != Some(index) {
             return Err(EscrowError::OutOfOrder);
         }
         // Only the remaining amount of a partially paid milestone is paid now.
@@ -2993,7 +2994,7 @@ impl Escrow {
         if m.released || is_reclaimed(&env, id, index) {
             return Err(EscrowError::MilestoneAlreadyReleased);
         }
-        if is_sequential(&env, id) && first_unreleased(&c) != Some(index) {
+        if is_sequential(&env, id) && first_unreleased(&env, &c) != Some(index) {
             return Err(EscrowError::OutOfOrder);
         }
         let paid = milestone_paid(&env, id, index);
@@ -3093,12 +3094,12 @@ impl Escrow {
         }
 
         // Sequential escrows: every milestone before a requested index must be
-        // already released or part of this batch.
+        // already released, reclaimed, or part of this batch.
         if is_sequential(&env, id) {
             for index in indices.iter() {
                 for j in 0..index {
                     let prior = c.milestones.get(j).ok_or(EscrowError::MilestoneNotFound)?;
-                    if !prior.released && !indices.contains(j) {
+                    if !prior.released && !is_reclaimed(&env, id, j) && !indices.contains(j) {
                         return Err(EscrowError::OutOfOrder);
                     }
                 }
@@ -4784,7 +4785,7 @@ impl Escrow {
 
     /// Returns the status and derived balances of one escrow. Read-only.
     pub fn get_escrow_summary(env: Env, id: u64) -> Result<EscrowSummary, EscrowError> {
-        summarize(&load(&env, id)?)
+        summarize(&env, &load(&env, id)?)
     }
 
     /// Returns up to `MAX_SUMMARY_BATCH` summaries; unknown and compacted ids
@@ -4799,7 +4800,7 @@ impl Escrow {
         let mut result = Vec::new(&env);
         for id in ids.iter() {
             if let Ok(c) = load(&env, id) {
-                if let Ok(summary) = summarize(&c) {
+                if let Ok(summary) = summarize(&env, &c) {
                     result.push_back(summary);
                 }
             }
