@@ -7481,6 +7481,134 @@ fn emergency_withdraw_pays_submitted_work_and_keeps_balances_consistent() {
     assert_eq!(s.token.balance(&s.client), 1_000 * U - 100 * U);
 }
 
+#[test]
+fn emergency_withdraw_mixed_sponsored_funded_pro_rata_refund() {
+    let s = setup();
+    let sponsor_a = Address::generate(&s.env);
+    let sponsor_b = Address::generate(&s.env);
+    let sac = StellarAssetClient::new(&s.env, &s.token.address);
+    sac.mint(&sponsor_a, &(200 * U));
+    sac.mint(&sponsor_b, &(100 * U));
+
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 400 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.deposit_from(&id, &sponsor_a, &(200 * U));
+    s.escrow.deposit_from(&id, &sponsor_b, &(100 * U));
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 400 * U);
+
+    set_ts(&s.env, 10_000);
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, 10_000 + EMERGENCY_EXIT_DELAY_SECS);
+
+    s.escrow.emergency_withdraw(&id, &s.client);
+
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+    assert_eq!(s.token.balance(&sponsor_a), 200 * U);
+    assert_eq!(s.token.balance(&sponsor_b), 100 * U);
+    assert_eq!(s.token.balance(&s.freelancer), 0);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+}
+
+#[test]
+fn emergency_withdraw_mixed_submitted_milestone_team_split_and_fee() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    let teammate = Address::generate(&s.env);
+    let sponsor = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&sponsor, &(150 * U));
+
+    s.escrow.set_fee(&500, &treasury);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    assert_eq!(s.escrow.get_escrow_fee(&id), 500);
+    s.escrow.set_team_split(
+        &id,
+        &vec![
+            &s.env,
+            (s.freelancer.clone(), 6_000),
+            (teammate.clone(), 4_000),
+        ],
+    );
+
+    s.escrow.deposit_funds(&id, &(150 * U));
+    s.escrow.deposit_from(&id, &sponsor, &(150 * U));
+    s.escrow.submit_milestone(&id, &0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 300 * U);
+
+    set_ts(&s.env, 5_000);
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, 5_000 + EMERGENCY_EXIT_DELAY_SECS);
+
+    s.escrow.emergency_withdraw(&id, &s.freelancer);
+
+    // Submitted milestone (100 * U): 5% fee (5 * U) to treasury, net 95 * U split 60/40.
+    assert_eq!(s.token.balance(&treasury), 5 * U);
+    assert_eq!(s.token.balance(&s.freelancer), 57 * U);
+    assert_eq!(s.token.balance(&teammate), 38 * U);
+    // Unsubmitted milestone (200 * U): refunded 50/50 pro-rata to client and sponsor.
+    assert_eq!(s.token.balance(&s.client), 950 * U);
+    assert_eq!(s.token.balance(&sponsor), 100 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+}
+
+#[test]
+fn emergency_withdraw_mixed_disputed_sponsored_split_and_bond() {
+    let s = setup();
+    let sponsor = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&sponsor, &(300 * U));
+
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 400 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.deposit_from(&id, &sponsor, &(300 * U));
+    open_dispute_bonded(&s, &id, &s.freelancer);
+    let bond = dispute_bond(400 * U);
+    assert!(bond > 0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Disputed);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 400 * U + bond);
+
+    set_ts(&s.env, 20_000);
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, 20_000 + EMERGENCY_EXIT_DELAY_SECS);
+
+    s.escrow.emergency_withdraw(&id, &s.client);
+
+    // 50/50 split of 400 * U: 200 * U to freelancer (+ dispute bond back to opener),
+    // 200 * U refunded pro-rata to funders (1/4 client = 50 * U, 3/4 sponsor = 150 * U).
+    assert_eq!(s.token.balance(&s.freelancer), 200 * U + bond);
+    assert_eq!(s.token.balance(&s.client), 950 * U);
+    assert_eq!(s.token.balance(&sponsor), 150 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_dispute_bond(&id), None);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+}
+
 // ---------------------------------------------------------------------------
 // Freelancer resignation
 // ---------------------------------------------------------------------------
