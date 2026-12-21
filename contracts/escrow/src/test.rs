@@ -11356,3 +11356,242 @@ fn stream_withdraw_and_stop_rejected_while_disputed() {
         amount + dispute_bond(amount)
     );
 }
+
+// =============================================================================
+// Performance baseline budget assertions (#1899)
+// =============================================================================
+
+const BUDGET_RELEASE_MILESTONES_MAX_CPU: u64 = 50_000_000;
+const BUDGET_RELEASE_MILESTONES_MAX_MEM: u64 = 10_000_000;
+
+const BUDGET_CANCEL_CONTRACT_MAX_CPU: u64 = 50_000_000;
+const BUDGET_CANCEL_CONTRACT_MAX_MEM: u64 = 10_000_000;
+
+const BUDGET_VOTE_RESOLUTION_MAX_CPU: u64 = 50_000_000;
+const BUDGET_VOTE_RESOLUTION_MAX_MEM: u64 = 10_000_000;
+
+const BUDGET_EXTEND_ESCROW_TTL_MAX_CPU: u64 = 50_000_000;
+const BUDGET_EXTEND_ESCROW_TTL_MAX_MEM: u64 = 10_000_000;
+
+const BUDGET_COMPACT_ESCROW_MAX_CPU: u64 = 50_000_000;
+const BUDGET_COMPACT_ESCROW_MAX_MEM: u64 = 10_000_000;
+
+const BUDGET_GET_ESCROW_SUMMARIES_MAX_CPU: u64 = 50_000_000;
+const BUDGET_GET_ESCROW_SUMMARIES_MAX_MEM: u64 = 10_000_000;
+
+const BUDGET_TEAM_SPLIT_RELEASE_MAX_CPU: u64 = 50_000_000;
+const BUDGET_TEAM_SPLIT_RELEASE_MAX_MEM: u64 = 10_000_000;
+
+fn measure_budget<F: FnOnce()>(env: &Env, f: F) -> (u64, u64) {
+    env.cost_estimate().budget().reset_default();
+    f();
+    let budget = env.cost_estimate().budget();
+    (budget.cpu_instruction_cost(), budget.memory_bytes_cost())
+}
+
+fn create_max_milestone_escrow(s: &Setup) -> (u64, Vec<u32>) {
+    let mut amounts = Vec::new(&s.env);
+    let mut indices = Vec::new(&s.env);
+    for i in 0..MAX_MILESTONES {
+        amounts.push_back(10 * U);
+        indices.push_back(i);
+    }
+    let id = s
+        .escrow
+        .create_contract(&s.client, &s.freelancer, &s.token.address, &amounts);
+    s.escrow
+        .deposit_funds(&id, &(i128::from(MAX_MILESTONES) * 10 * U));
+    (id, indices)
+}
+
+#[test]
+fn budget_release_milestones() {
+    let s = setup();
+    let (id, indices) = create_max_milestone_escrow(&s);
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        s.escrow.release_milestones(&id, &indices);
+    });
+    std::println!("budget_release_milestones: cpu={cpu} mem={mem}");
+
+    assert!(
+        cpu < BUDGET_RELEASE_MILESTONES_MAX_CPU,
+        "release_milestones CPU {cpu} exceeded ceiling {BUDGET_RELEASE_MILESTONES_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_RELEASE_MILESTONES_MAX_MEM,
+        "release_milestones mem {mem} exceeded ceiling {BUDGET_RELEASE_MILESTONES_MAX_MEM}"
+    );
+}
+
+#[test]
+fn budget_cancel_contract() {
+    let s = setup();
+    let total = i128::from(MAX_FUNDERS) * 10 * U;
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, total],
+    );
+    let sac = StellarAssetClient::new(&s.env, &s.token.address);
+    for _ in 0..MAX_FUNDERS {
+        let sponsor = Address::generate(&s.env);
+        sac.mint(&sponsor, &(10 * U));
+        s.escrow.deposit_from(&id, &sponsor, &(10 * U));
+    }
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        s.escrow.cancel_contract(&id);
+    });
+    std::println!("budget_cancel_contract: cpu={cpu} mem={mem}");
+
+    assert!(
+        cpu < BUDGET_CANCEL_CONTRACT_MAX_CPU,
+        "cancel_contract CPU {cpu} exceeded ceiling {BUDGET_CANCEL_CONTRACT_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_CANCEL_CONTRACT_MAX_MEM,
+        "cancel_contract mem {mem} exceeded ceiling {BUDGET_CANCEL_CONTRACT_MAX_MEM}"
+    );
+}
+
+#[test]
+fn budget_vote_resolution() {
+    let s = setup();
+    let mut members = Vec::new(&s.env);
+    for _ in 0..PANEL_MAX_MEMBERS {
+        members.push_back(Address::generate(&s.env));
+    }
+    // Quorum of 4 out of 7; cast 3 votes beforehand, measure the 4th vote that settles.
+    let threshold = (PANEL_MAX_MEMBERS / 2) + 1;
+    s.escrow.set_panel(&members, &threshold);
+    let id = disputed_high_value_escrow(&s, PANEL_THRESHOLD_AMOUNT);
+    for i in 0..(threshold - 1) {
+        let voter = members.get(i).unwrap();
+        s.escrow.vote_resolution(&voter, &id, &5_000);
+    }
+    let deciding_voter = members.get(threshold - 1).unwrap();
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        s.escrow.vote_resolution(&deciding_voter, &id, &5_000);
+    });
+    std::println!("budget_vote_resolution: cpu={cpu} mem={mem}");
+
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Resolved);
+    assert!(
+        cpu < BUDGET_VOTE_RESOLUTION_MAX_CPU,
+        "vote_resolution CPU {cpu} exceeded ceiling {BUDGET_VOTE_RESOLUTION_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_VOTE_RESOLUTION_MAX_MEM,
+        "vote_resolution mem {mem} exceeded ceiling {BUDGET_VOTE_RESOLUTION_MAX_MEM}"
+    );
+}
+
+#[test]
+fn budget_extend_escrow_ttl() {
+    let s = setup();
+    let (id, _indices) = create_max_milestone_escrow(&s);
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        s.escrow.extend_escrow_ttl(&id);
+    });
+    std::println!("budget_extend_escrow_ttl: cpu={cpu} mem={mem}");
+
+    assert!(
+        cpu < BUDGET_EXTEND_ESCROW_TTL_MAX_CPU,
+        "extend_escrow_ttl CPU {cpu} exceeded ceiling {BUDGET_EXTEND_ESCROW_TTL_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_EXTEND_ESCROW_TTL_MAX_MEM,
+        "extend_escrow_ttl mem {mem} exceeded ceiling {BUDGET_EXTEND_ESCROW_TTL_MAX_MEM}"
+    );
+}
+
+#[test]
+fn budget_compact_escrow() {
+    let s = setup();
+    let (id, indices) = create_max_milestone_escrow(&s);
+    s.escrow.release_milestones(&id, &indices);
+    s.escrow.issue_reputation(&id, &5);
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        s.escrow.compact_escrow(&id);
+    });
+    std::println!("budget_compact_escrow: cpu={cpu} mem={mem}");
+
+    assert!(
+        cpu < BUDGET_COMPACT_ESCROW_MAX_CPU,
+        "compact_escrow CPU {cpu} exceeded ceiling {BUDGET_COMPACT_ESCROW_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_COMPACT_ESCROW_MAX_MEM,
+        "compact_escrow mem {mem} exceeded ceiling {BUDGET_COMPACT_ESCROW_MAX_MEM}"
+    );
+}
+
+#[test]
+fn budget_get_escrow_summaries() {
+    let s = setup();
+    let mut ids = Vec::new(&s.env);
+    for _ in 0..MAX_SUMMARY_BATCH {
+        let id = s.escrow.create_contract(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 10 * U],
+        );
+        ids.push_back(id);
+    }
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        let summaries = s.escrow.get_escrow_summaries(&ids);
+        assert_eq!(summaries.len(), MAX_SUMMARY_BATCH);
+    });
+    std::println!("budget_get_escrow_summaries: cpu={cpu} mem={mem}");
+
+    assert!(
+        cpu < BUDGET_GET_ESCROW_SUMMARIES_MAX_CPU,
+        "get_escrow_summaries CPU {cpu} exceeded ceiling {BUDGET_GET_ESCROW_SUMMARIES_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_GET_ESCROW_SUMMARIES_MAX_MEM,
+        "get_escrow_summaries mem {mem} exceeded ceiling {BUDGET_GET_ESCROW_SUMMARIES_MAX_MEM}"
+    );
+}
+
+#[test]
+fn budget_team_split_release() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    let payees = vec![
+        &s.env,
+        (s.freelancer.clone(), 2_000u32),
+        (Address::generate(&s.env), 2_000u32),
+        (Address::generate(&s.env), 2_000u32),
+        (Address::generate(&s.env), 2_000u32),
+        (Address::generate(&s.env), 2_000u32),
+    ];
+    s.escrow.set_team_split(&id, &payees);
+    s.escrow.deposit_funds(&id, &(100 * U));
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        s.escrow.release_milestone(&id, &0);
+    });
+    std::println!("budget_team_split_release: cpu={cpu} mem={mem}");
+
+    assert!(
+        cpu < BUDGET_TEAM_SPLIT_RELEASE_MAX_CPU,
+        "team_split_release CPU {cpu} exceeded ceiling {BUDGET_TEAM_SPLIT_RELEASE_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_TEAM_SPLIT_RELEASE_MAX_MEM,
+        "team_split_release mem {mem} exceeded ceiling {BUDGET_TEAM_SPLIT_RELEASE_MAX_MEM}"
+    );
+}
