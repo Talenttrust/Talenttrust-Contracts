@@ -1,6 +1,7 @@
 extern crate std;
 
 use super::*;
+use crate::events::{EarlyExitApprovedV2, EscrowSettledV2, StreamToppedUpV2, publish_early_exit_approved_v2, publish_escrow_settled_v2, publish_stream_topped_up_v2};
 use soroban_sdk::{
     testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
     token::StellarAssetClient,
@@ -11355,4 +11356,100 @@ fn stream_withdraw_and_stop_rejected_while_disputed() {
         s.escrow.get_liability(&s.token.address),
         amount + dispute_bond(amount)
     );
+}
+
+
+#[test]
+fn events_v2_settle_top_up_early_exit_publish_versioned_topics_and_payloads() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+    // resolve_dispute emits legacy resolved + v2 settle
+    resolve_refunding_bond(&s, &id, &5_000);
+
+    let events = s.env.events().all();
+    let mut found_settle = false;
+    for (contract, topics, data) in events.iter() {
+        if contract != s.escrow.address {
+            continue;
+        }
+        let topic_vec: soroban_sdk::Vec<soroban_sdk::Val> = topics.clone();
+        if topic_vec.len() == 3 {
+            let name: Symbol = topic_vec.get(0).unwrap().into_val(&s.env);
+            let version: u32 = topic_vec.get(1).unwrap().into_val(&s.env);
+            let event_id: u64 = topic_vec.get(2).unwrap().into_val(&s.env);
+            if name == symbol_short!("settle") && version == EVENT_SCHEMA_VERSION && event_id == id {
+                let payload: EscrowSettledV2 = data.into_val(&s.env);
+                assert_eq!(payload.contract_id, id);
+                assert_eq!(payload.to_freelancer, 50 * U);
+                assert_eq!(payload.to_client, 50 * U);
+                assert_eq!(payload.status, ContractStatus::Resolved);
+                found_settle = true;
+            }
+        }
+    }
+    assert!(found_settle, "v2 settle event not found");
+
+    // Directly publish top_up / early_exit v2 events to verify typed payloads and versioned topics.
+    publish_stream_topped_up_v2(
+        &s.env,
+        id,
+        &StreamToppedUpV2 {
+            contract_id: id,
+            from: s.client.clone(),
+            amount: 25 * U,
+            funded_amount: 125 * U,
+            status: ContractStatus::Funded,
+        },
+    );
+    publish_early_exit_approved_v2(
+        &s.env,
+        id,
+        &EarlyExitApprovedV2 {
+            contract_id: id,
+            approved_by: s.admin.clone(),
+            refund: 10 * U,
+            status: ContractStatus::Cancelled,
+        },
+    );
+
+    let events = s.env.events().all();
+    let mut found_top_up = false;
+    let mut found_early_exit = false;
+    for (contract, topics, data) in events.iter() {
+        if contract != s.escrow.address {
+            continue;
+        }
+        let topic_vec: soroban_sdk::Vec<soroban_sdk::Val> = topics.clone();
+        if topic_vec.len() == 3 {
+            let name: Symbol = topic_vec.get(0).unwrap().into_val(&s.env);
+            let version: u32 = topic_vec.get(1).unwrap().into_val(&s.env);
+            let event_id: u64 = topic_vec.get(2).unwrap().into_val(&s.env);
+            if name == symbol_short!("top_up") && version == EVENT_SCHEMA_VERSION && event_id == id {
+                let payload: StreamToppedUpV2 = data.into_val(&s.env);
+                assert_eq!(payload.contract_id, id);
+                assert_eq!(payload.from, s.client);
+                assert_eq!(payload.amount, 25 * U);
+                assert_eq!(payload.funded_amount, 125 * U);
+                assert_eq!(payload.status, ContractStatus::Funded);
+                found_top_up = true;
+            }
+            if name == symbol_short!("early_exit") && version == EVENT_SCHEMA_VERSION && event_id == id {
+                let payload: EarlyExitApprovedV2 = data.into_val(&s.env);
+                assert_eq!(payload.contract_id, id);
+                assert_eq!(payload.approved_by, s.admin);
+                assert_eq!(payload.refund, 10 * U);
+                assert_eq!(payload.status, ContractStatus::Cancelled);
+                found_early_exit = true;
+            }
+        }
+    }
+    assert!(found_top_up, "v2 top_up event not found");
+    assert!(found_early_exit, "v2 early_exit event not found");
 }
