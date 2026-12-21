@@ -2423,6 +2423,9 @@ impl Escrow {
     pub fn freeze_escrow(env: Env, id: u64, reason: Symbol) -> Result<(), EscrowError> {
         require_admin(&env)?;
         if !escrow_exists(&env, id) {
+            if is_compacted(&env, id) {
+                return Err(EscrowError::EscrowCompacted);
+            }
             return Err(EscrowError::ContractNotFound);
         }
         if escrow_frozen(&env, id) {
@@ -2441,16 +2444,15 @@ impl Escrow {
     pub fn unfreeze_escrow(env: Env, id: u64) -> Result<(), EscrowError> {
         require_admin(&env)?;
         if !escrow_exists(&env, id) {
+            if is_compacted(&env, id) {
+                return Err(EscrowError::EscrowCompacted);
+            }
             return Err(EscrowError::ContractNotFound);
         }
         if !escrow_frozen(&env, id) {
             return Err(EscrowError::InvalidStatus);
         }
-        let key = DataKey::Frozen(id);
-        env.storage().persistent().set(&key, &false);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        env.storage().persistent().remove(&DataKey::Frozen(id));
         env.events().publish((symbol_short!("unfrozen"), id), ());
         Ok(())
     }
