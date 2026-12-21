@@ -3923,7 +3923,7 @@ fn panel_two_of_three_different_votes_do_not_settle_until_matching() {
 }
 
 #[test]
-fn vote_change_replaces_vote_and_requires_membership() {
+fn panel_vote_change_replaces_vote_and_requires_membership() {
     let s = setup();
     let m1 = Address::generate(&s.env);
     let m2 = Address::generate(&s.env);
@@ -3944,8 +3944,12 @@ fn vote_change_replaces_vote_and_requires_membership() {
         Err(Ok(EscrowError::InvalidSplit))
     );
     // Parties to the escrow cannot vote, even if on the panel.
-    s.escrow
-        .set_panel(&vec![&s.env, s.client.clone(), m1.clone(), m2.clone()], &2);
+    let updated_members = vec![&s.env, s.client.clone(), m1.clone(), m2.clone()];
+    s.escrow.schedule_panel_change(&updated_members, &2);
+    s.env
+        .ledger()
+        .set_timestamp(s.env.ledger().timestamp() + PARAM_DELAY_SECS);
+    s.escrow.execute_panel_change();
     assert_eq!(
         s.escrow.try_vote_resolution(&s.client, &id, &5_000),
         Err(Ok(EscrowError::Unauthorized))
@@ -3989,9 +3993,21 @@ fn panel_change_mid_dispute_ignores_removed_members_votes() {
         .set_panel(&vec![&s.env, m1.clone(), m2.clone(), m3.clone()], &2);
     let id = disputed_high_value_escrow(&s, PANEL_THRESHOLD_AMOUNT);
     s.escrow.vote_resolution(&m1, &id, &3_000);
-    // Rule: when the panel changes, votes from removed members stop counting.
-    s.escrow
-        .set_panel(&vec![&s.env, m2.clone(), m3.clone(), m4.clone()], &2);
+    // A scheduled panel does not change membership or vote eligibility yet.
+    let replacement = vec![&s.env, m2.clone(), m3.clone(), m4.clone()];
+    s.escrow.schedule_panel_change(&replacement, &2);
+    assert_eq!(
+        s.escrow.get_panel().unwrap().members,
+        vec![&s.env, m1.clone(), m2.clone(), m3.clone()]
+    );
+    assert_eq!(
+        s.escrow.try_vote_resolution(&m4, &id, &3_000),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    let eta = s.escrow.get_pending_panel_change().unwrap().eta;
+    s.env.ledger().set_timestamp(eta);
+    s.escrow.execute_panel_change();
+    // Once executed, votes from removed members stop counting.
     s.escrow.vote_resolution(&m2, &id, &3_000);
     assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Disputed);
     assert_eq!(s.token.balance(&s.freelancer), 0);
@@ -4027,7 +4043,7 @@ fn below_threshold_escrow_still_settles_via_resolve_dispute() {
 }
 
 #[test]
-fn set_panel_validates_threshold_and_members() {
+fn panel_set_panel_validates_threshold_and_members() {
     let s = setup();
     let m1 = Address::generate(&s.env);
     let m2 = Address::generate(&s.env);
@@ -4065,6 +4081,89 @@ fn set_panel_validates_threshold_and_members() {
     let panel = s.escrow.get_panel().unwrap();
     assert_eq!(panel.threshold, 2);
     assert_eq!(panel.members.len(), 2);
+    assert_eq!(
+        s.escrow
+            .try_set_panel(&vec![&s.env, m1.clone(), m2.clone()], &2),
+        Err(Ok(EscrowError::UpgradeNotReady))
+    );
+    assert_eq!(
+        s.escrow
+            .try_schedule_panel_change(&vec![&s.env, m1.clone(), m2.clone(), m1], &2),
+        Err(Ok(EscrowError::InvalidPanel))
+    );
+}
+
+#[test]
+fn panel_change_timelock_delays_execution_and_emits_events() {
+    let s = setup();
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    let m3 = Address::generate(&s.env);
+    let current_members = vec![&s.env, m1.clone(), m2.clone()];
+    let new_members = vec![&s.env, m2.clone(), m3.clone()];
+    s.escrow.set_panel(&current_members, &2);
+    let eta = s.env.ledger().timestamp() + PARAM_DELAY_SECS;
+
+    s.escrow.schedule_panel_change(&new_members, &2);
+    let ev = s.env.events().all().last().unwrap();
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        Symbol::new(&s.env, "panel_sched")
+    );
+    assert_eq!(
+        <(Vec<Address>, u32, u64)>::try_from_val(&s.env, &ev.2).unwrap(),
+        (new_members.clone(), 2, eta)
+    );
+    assert_eq!(s.escrow.get_panel().unwrap().members, current_members);
+    assert_eq!(
+        s.escrow.try_execute_panel_change(),
+        Err(Ok(EscrowError::UpgradeNotReady))
+    );
+    assert_eq!(
+        s.escrow.get_pending_panel_change().unwrap().eta,
+        eta
+    );
+
+    s.env.ledger().set_timestamp(eta);
+    s.escrow.execute_panel_change();
+    let ev = s.env.events().all().last().unwrap();
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        Symbol::new(&s.env, "panel_exec")
+    );
+    assert_eq!(
+        <(Vec<Address>, u32)>::try_from_val(&s.env, &ev.2).unwrap(),
+        (new_members.clone(), 2)
+    );
+    assert_eq!(s.escrow.get_panel().unwrap().members, new_members);
+    assert_eq!(s.escrow.get_pending_panel_change(), None);
+}
+
+#[test]
+fn panel_change_cancel_clears_pending_and_emits_event() {
+    let s = setup();
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    let members = vec![&s.env, m1, m2];
+    s.escrow.set_panel(&members, &2);
+    assert_eq!(
+        s.escrow.try_cancel_panel_change(),
+        Err(Ok(EscrowError::NoPendingUpgrade))
+    );
+
+    let replacement = vec![&s.env, Address::generate(&s.env)];
+    s.escrow.schedule_panel_change(&replacement, &1);
+    s.escrow.cancel_panel_change();
+    let ev = s.env.events().all().last().unwrap();
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        Symbol::new(&s.env, "panel_cncl")
+    );
+    assert_eq!(
+        <(Vec<Address>, u32)>::try_from_val(&s.env, &ev.2).unwrap(),
+        (replacement, 1)
+    );
+    assert_eq!(s.escrow.get_pending_panel_change(), None);
 }
 
 #[test]
