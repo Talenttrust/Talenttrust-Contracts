@@ -5414,3 +5414,5 @@ mod events {
 
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_golden;
