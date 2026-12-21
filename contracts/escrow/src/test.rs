@@ -9475,6 +9475,7 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::PendingFeeChange
         | DataKey::DisputeOpenedAt(_)
         | DataKey::MilestoneDue(_)
+        | DataKey::MilestoneDueAck(_)
         | DataKey::MilestoneReclaimed(_, _)
         | DataKey::AllowedToken(_)
         | DataKey::AllowlistEnabled
@@ -9989,6 +9990,7 @@ fn due_fixture(s: &Setup) -> u64 {
     let id = two_milestone_escrow(s);
     s.escrow
         .set_milestone_due(&id, &vec![&s.env, 10_000u64, 20_000u64]);
+    s.escrow.accept_milestone_due(&id);
     id
 }
 
@@ -10040,6 +10042,87 @@ fn milestone_due_dates_require_increasing_and_matching_length() {
 }
 
 #[test]
+fn milestone_due_rejects_past_dates() {
+    let s = setup();
+    let id = two_milestone_escrow(&s);
+    at_time(&s.env, 10_000);
+    assert_eq!(
+        s.escrow
+            .try_set_milestone_due(&id, &vec![&s.env, 10_000u64, 20_000u64]),
+        Err(Ok(EscrowError::InvalidMetadata))
+    );
+    assert_eq!(
+        s.escrow
+            .try_set_milestone_due(&id, &vec![&s.env, 9_999u64, 20_000u64]),
+        Err(Ok(EscrowError::InvalidMetadata))
+    );
+    assert_eq!(s.escrow.get_milestone_due(&id, &0), None);
+    // Strictly after the current ledger timestamp is accepted.
+    s.escrow
+        .set_milestone_due(&id, &vec![&s.env, 10_001u64, 20_000u64]);
+    assert_eq!(s.escrow.get_milestone_due(&id, &0), Some(10_001));
+}
+
+#[test]
+fn milestone_due_reclaim_requires_freelancer_ack() {
+    let s = setup();
+    let id = two_milestone_escrow(&s);
+    s.escrow
+        .set_milestone_due(&id, &vec![&s.env, 10_000u64, 20_000u64]);
+    s.escrow.deposit_funds(&id, &(300 * U));
+    at_time(&s.env, 10_001);
+    assert_eq!(
+        s.escrow.try_reclaim_overdue(&id, &0),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(s.escrow.get_contract(&id).funded_amount, 300 * U);
+
+    // Only the freelancer may acknowledge the due dates.
+    s.env.mock_auths(&[MockAuth {
+        address: &s.client,
+        invoke: &MockAuthInvoke {
+            contract: &s.escrow.address,
+            fn_name: "accept_milestone_due",
+            args: (id,).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(s.escrow.try_accept_milestone_due(&id).is_err());
+
+    s.env.mock_all_auths();
+    s.escrow.accept_milestone_due(&id);
+    assert!(s.escrow.is_milestone_due_acked(&id));
+    s.escrow.reclaim_overdue(&id, &0);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.funded_amount, 200 * U);
+    assert_eq!(c.refunded_amount, 100 * U);
+}
+
+#[test]
+fn milestone_due_resetting_dates_requires_new_ack() {
+    let s = setup();
+    let id = two_milestone_escrow(&s);
+    s.escrow
+        .set_milestone_due(&id, &vec![&s.env, 10_000u64, 20_000u64]);
+    s.escrow.accept_milestone_due(&id);
+    assert!(s.escrow.is_milestone_due_acked(&id));
+
+    s.escrow
+        .set_milestone_due(&id, &vec![&s.env, 15_000u64, 25_000u64]);
+    assert!(!s.escrow.is_milestone_due_acked(&id));
+    s.escrow.deposit_funds(&id, &(300 * U));
+    at_time(&s.env, 15_001);
+    assert_eq!(
+        s.escrow.try_reclaim_overdue(&id, &0),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+
+    s.escrow.accept_milestone_due(&id);
+    s.escrow.reclaim_overdue(&id, &0);
+    assert_eq!(s.escrow.get_contract(&id).funded_amount, 200 * U);
+}
+
+#[test]
 fn milestone_due_writes_are_client_only() {
     let s = setup();
     let id = two_milestone_escrow(&s);
@@ -10057,6 +10140,7 @@ fn milestone_due_writes_are_client_only() {
 
     s.env.mock_all_auths();
     s.escrow.set_milestone_due(&id, &dates);
+    s.escrow.accept_milestone_due(&id);
     s.escrow.deposit_funds(&id, &(300 * U));
     at_time(&s.env, 10_001);
     s.env.mock_auths(&[MockAuth {
@@ -10230,6 +10314,7 @@ fn milestone_due_reclaim_refunds_sponsors_proportionally() {
     let id = two_milestone_escrow(&s);
     s.escrow
         .set_milestone_due(&id, &vec![&s.env, 10_000u64, 20_000u64]);
+    s.escrow.accept_milestone_due(&id);
     let sponsor = Address::generate(&s.env);
     StellarAssetClient::new(&s.env, &s.token.address).mint(&sponsor, &(300 * U));
     s.escrow.deposit_from(&id, &sponsor, &(300 * U));
@@ -10258,9 +10343,13 @@ fn milestone_due_side_keys_extend_ttl() {
     s.escrow.reclaim_overdue(&id, &0);
     s.env.ledger().set_sequence_number(QUIET);
     assert!(persistent_ttl(&s, &DataKey::MilestoneDue(id)) < PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &DataKey::MilestoneDueAck(id)) < PERSISTENT_TTL_THRESHOLD);
     s.escrow.extend_escrow_ttl(&id);
     assert!(
         persistent_ttl(&s, &DataKey::MilestoneDue(id)) >= PERSISTENT_TTL_THRESHOLD
+    );
+    assert!(
+        persistent_ttl(&s, &DataKey::MilestoneDueAck(id)) >= PERSISTENT_TTL_THRESHOLD
     );
     assert!(
         persistent_ttl(&s, &DataKey::MilestoneReclaimed(id, 0)) >= PERSISTENT_TTL_THRESHOLD
@@ -11091,6 +11180,7 @@ fn compact_reclaims_side_entries_and_keeps_read_paths() {
         DataKey::Amendment(id),
         DataKey::AmendNonce(id),
         DataKey::MilestoneDue(id),
+        DataKey::MilestoneDueAck(id),
         DataKey::DisputeOpenedAt(id),
         DataKey::Submitted(id, 0),
         DataKey::Delivery(id, 0),
