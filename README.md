@@ -82,6 +82,7 @@ Machine-readable details are in [deployments/testnet.json](deployments/testnet.j
 | `set_paused(caller, paused)` / `is_paused()` | admin or Pauser / - | Circuit breaker for all mutations |
 | `set_max_open_escrows(max)` | admin | Cap the number of concurrently open (non-terminal) escrows per client; `0` (default) means unlimited. Emits `("max_open",) -> max` |
 | `get_open_escrows(client)` | - | Number of currently open escrows created by `client` |
+| `recount_open_escrows(client, start, limit)` | anyone | Recompute a legacy client's open-escrow count from its party index in pages of at most 50 (`ESCROW_INDEX_PAGE_SIZE`). Resumable and idempotent; the final page writes `OpenCount` and emits `("recount",) -> open_count` |
 | `set_fee(fee_bps, treasury)` | admin | Protocol fee on freelancer-side payouts (releases, claims, the freelancer share of disputes/settlements), capped at `MAX_FEE_BPS = 500` (`FeeTooHigh` (`49`) above); each escrow snapshots the rate at creation, so later changes never apply to it. Refunds are fee-free. Emits `("fee_set",) -> (fee_bps, treasury)`; `ReleaseEvent.fee` reports the fee per release |
 | `get_fee_config()`, `get_escrow_fee(id)` | - | `(fee_bps, Option<treasury>)` and an escrow's snapshotted rate |
 | `set_token_allowed(token, allowed)` / `is_token_allowed(token)` | admin / - | Add or remove a settlement token from the allowlist (persistent `AllowedToken(Address)` with TTL extension; rejects the contract's own address with `InvalidParties`). Removing a token does not block settlement of existing escrows. Emits `("tok_allow",) -> (token, allowed)` |
@@ -239,7 +240,18 @@ single client may hold at once:
 
 Escrows created before this feature have no counter entry: they read as zero,
 and their eventual terminal transition decrements at zero, leaving the counter
-unchanged.
+unchanged. `recount_open_escrows(client, start, limit)` backfills the counter
+from the client party index:
+
+- Permissionless and bounded: each call scans at most
+  `min(limit, ESCROW_INDEX_PAGE_SIZE)` (50) ids, counts only `Created`, `Funded`
+  and `Disputed` escrows, and skips compacted ids.
+- Resumable across calls via a persistent `OpenCountBackfill(client)` cursor
+  `(next_start, open_so_far)`; repeating a completed step or calling again with
+  the same `start` does not double-count.
+- The final page writes `OpenCount` and removes the cursor; `get_open_escrows`
+  and the cap check immediately reflect the backfilled count. That call emits
+  `("recount",) -> open_count`.
 
 ### Change-order gates
 

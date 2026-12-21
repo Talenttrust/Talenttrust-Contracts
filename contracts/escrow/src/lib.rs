@@ -644,6 +644,8 @@ enum DataKey {
     MaxOpenEscrows,
     /// Dispute evidence `(submitter, hash, submitted_at)` in submission order.
     Evidence(u64),
+    /// Cursor `(next_start, open_so_far)` for an in-progress open-count backfill.
+    OpenCountBackfill(Address),
 }
 
 #[contract]
@@ -2478,6 +2480,62 @@ impl Escrow {
     /// transition (`Completed`, `Resolved`, `Cancelled`) decrements it.
     pub fn get_open_escrows(env: Env, client: Address) -> u32 {
         open_escrows(&env, &client)
+    }
+
+    /// Recomputes `client`'s open-escrow count from the client party index in
+    /// bounded pages. Permissionless and resumable: repeat with the same `start`
+    /// to retry a page, or advance by `ESCROW_INDEX_PAGE_SIZE` until the final
+    /// page writes `OpenCount`. Emits `("recount",) -> open_count` when finalized.
+    pub fn recount_open_escrows(env: Env, client: Address, start: u32, limit: u32) -> u32 {
+        let progress_key = DataKey::OpenCountBackfill(client.clone());
+        let progress: Option<(u32, u32)> = env.storage().persistent().get(&progress_key);
+
+        let open_so_far = match (start, progress) {
+            (0, Some((cursor, count))) if cursor > 0 => return count,
+            (0, _) => 0,
+            (_, Some((cursor, count))) => {
+                if start != cursor {
+                    return open_escrows(&env, &client);
+                }
+                count
+            }
+            (_, None) => return open_escrows(&env, &client),
+        };
+
+        let total = party_index_count(&env, &client, true);
+        let page = core::cmp::min(limit, ESCROW_INDEX_PAGE_SIZE);
+        let ids = read_party_index(&env, &client, start, page, true);
+        let mut open = open_so_far;
+        for id in ids.iter() {
+            if is_compacted(&env, id) {
+                continue;
+            }
+            if let Ok(c) = load(&env, id) {
+                if matches!(
+                    c.status,
+                    ContractStatus::Created | ContractStatus::Funded | ContractStatus::Disputed
+                ) {
+                    open = open.saturating_add(1);
+                }
+            }
+        }
+
+        let next = start.saturating_add(ids.len());
+        if page == 0 || ids.is_empty() || next >= total {
+            write_open_escrows(&env, &client, open);
+            env.storage().persistent().remove(&progress_key);
+            env.events().publish((symbol_short!("recount"),), open);
+        } else {
+            env.storage()
+                .persistent()
+                .set(&progress_key, &(next, open));
+            env.storage().persistent().extend_ttl(
+                &progress_key,
+                PERSISTENT_TTL_THRESHOLD,
+                PERSISTENT_TTL_EXTEND,
+            );
+        }
+        open
     }
 
     /// Admin adds or removes `token` from the settlement-token allowlist.
