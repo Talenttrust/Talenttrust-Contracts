@@ -10250,6 +10250,149 @@ fn milestone_due_reclaim_refunds_sponsors_proportionally() {
 }
 
 #[test]
+fn milestone_due_reclaim_partial_escrow_refunds_only_funded_share() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 100 * U, 100 * U],
+    );
+    s.escrow.set_milestone_due(
+        &id,
+        &vec![&s.env, 10_000u64, 20_000u64, 30_000u64],
+    );
+    s.escrow.deposit_funds(&id, &(200 * U));
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Created);
+    at_time(&s.env, 20_001);
+
+    // 200 funded against 300 total: the reclaimed milestone absorbs the 100
+    // unfunded share, so nothing is refunded.
+    s.escrow.reclaim_overdue(&id, &1);
+    let (topics, data) = last_global_event(&s);
+
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Funded);
+    assert_eq!(c.total_amount, 200 * U);
+    assert_eq!(c.funded_amount, 200 * U);
+    assert_eq!(c.refunded_amount, 0);
+    assert_eq!(s.token.balance(&s.client), 800 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 200 * U);
+    assert_invariants(&s, &c);
+
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        symbol_short!("reclaim")
+    );
+    assert_eq!(
+        u64::try_from_val(&s.env, &topics.get(1).unwrap()).unwrap(),
+        id
+    );
+    assert_eq!(
+        <(u32, i128, ContractStatus)>::try_from_val(&s.env, &data).unwrap(),
+        (1, 0, ContractStatus::Funded)
+    );
+
+    // Funding the shrunk total no longer blocks submission or over-funds it.
+    s.escrow.submit_milestone(&id, &2);
+    assert_eq!(
+        s.escrow.try_deposit_funds(&id, &U),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
+fn milestone_due_reclaim_partial_escrow_fully_funded_refunds_unpaid() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 100 * U, 100 * U],
+    );
+    s.escrow.set_milestone_due(
+        &id,
+        &vec![&s.env, 10_000u64, 20_000u64, 30_000u64],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+    at_time(&s.env, 10_001);
+
+    // Fully funded: there is no unfunded share, so the full unpaid 100 is refunded.
+    s.escrow.reclaim_overdue(&id, &0);
+    let (_, data) = last_global_event(&s);
+
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Funded);
+    assert_eq!(c.total_amount, 200 * U);
+    assert_eq!(c.funded_amount, 200 * U);
+    assert_eq!(c.refunded_amount, 100 * U);
+    assert_eq!(s.token.balance(&s.client), 800 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 200 * U);
+    assert_invariants(&s, &c);
+
+    assert_eq!(
+        <(u32, i128, ContractStatus)>::try_from_val(&s.env, &data).unwrap(),
+        (0, 100 * U, ContractStatus::Funded)
+    );
+}
+
+#[test]
+fn milestone_due_reclaim_partial_sponsor_refunds_are_pro_rata() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 100 * U, 100 * U],
+    );
+    s.escrow.set_milestone_due(
+        &id,
+        &vec![&s.env, 10_000u64, 20_000u64, 30_000u64],
+    );
+    let sponsor_a = Address::generate(&s.env);
+    let sponsor_b = Address::generate(&s.env);
+    let sac = StellarAssetClient::new(&s.env, &s.token.address);
+    sac.mint(&sponsor_a, &(150 * U));
+    sac.mint(&sponsor_b, &(100 * U));
+    s.escrow.deposit_from(&id, &sponsor_a, &(150 * U));
+    s.escrow.deposit_from(&id, &sponsor_b, &(100 * U));
+    at_time(&s.env, 10_001);
+
+    // 250 funded against 300 total: reclaiming milestone 0 refunds 50
+    // (100 unpaid minus the 50 unfunded share), split 30/20 between sponsors.
+    s.escrow.reclaim_overdue(&id, &0);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Funded);
+    assert_eq!(c.total_amount, 200 * U);
+    assert_eq!(c.funded_amount, 200 * U);
+    assert_eq!(c.refunded_amount, 50 * U);
+    assert_eq!(s.token.balance(&sponsor_a), 30 * U);
+    assert_eq!(s.token.balance(&sponsor_b), 20 * U);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+    assert_invariants(&s, &c);
+
+    // Later refunds stay proportional to the shrunk contributions (120/80).
+    at_time(&s.env, 20_001);
+    s.escrow.reclaim_overdue(&id, &1);
+    assert_eq!(s.token.balance(&sponsor_a), 90 * U);
+    assert_eq!(s.token.balance(&sponsor_b), 60 * U);
+    assert_invariants(&s, &s.escrow.get_contract(&id));
+
+    at_time(&s.env, 30_001);
+    s.escrow.reclaim_overdue(&id, &2);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Cancelled);
+    assert_eq!(c.total_amount, 0);
+    assert_eq!(c.funded_amount, 0);
+    assert_eq!(c.refunded_amount, 250 * U);
+    assert_eq!(s.token.balance(&sponsor_a), 150 * U);
+    assert_eq!(s.token.balance(&sponsor_b), 100 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_invariants(&s, &c);
+}
+
+#[test]
 fn milestone_due_side_keys_extend_ttl() {
     let s = setup();
     let id = due_fixture(&s);

@@ -3659,12 +3659,15 @@ impl Escrow {
     }
 
     /// Client reclaims a milestone whose agreed due date has passed and that
-    /// the freelancer never submitted. Its unpaid amount is refunded to the
-    /// funders and removed from the escrow's `total_amount`/`funded_amount`; a
-    /// partially paid milestone refunds only what is still unpaid. Once no
+    /// the freelancer never submitted. The reclaimed milestone absorbs the
+    /// escrow's unfunded share first, so only its funded unpaid value is
+    /// refunded to the funders; its unpaid amount is removed from
+    /// `total_amount` and any refund from `funded_amount`. A partially paid
+    /// milestone refunds only what is still unpaid. If the shrunk total equals
+    /// `funded_amount` while `Created`, the escrow becomes `Funded`. Once no
     /// milestone is left outstanding the remainder is closed as `Cancelled`.
     /// Submitted milestones can never be reclaimed (`InvalidStatus`).
-    /// Emits `("reclaim", id) -> (index, refund)`.
+    /// Emits `("reclaim", id) -> (index, refund, status)`.
     pub fn reclaim_overdue(env: Env, id: u64, index: u32) -> Result<(), EscrowError> {
         require_not_paused(&env, PAUSE_CANCEL)?;
         let mut c = load(&env, id)?;
@@ -3701,8 +3704,14 @@ impl Escrow {
             .funded_amount
             .checked_sub(c.released_amount)
             .ok_or(EscrowError::ArithmeticOverflow)?;
-        // Never refund more than the escrow actually holds (partial funding).
-        let refund = unpaid.min(held).max(0);
+        // The reclaimed milestone absorbs the escrow's unfunded share first, so
+        // only its funded unpaid value is refunded. Never refund more than held.
+        let unfunded = c
+            .total_amount
+            .checked_sub(c.funded_amount)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        let funded_unpaid = unpaid.saturating_sub(unfunded).max(0);
+        let refund = funded_unpaid.min(held).max(0);
 
         refund_funders_shrink(&env, &c, refund)?;
         c.refunded_amount = c
@@ -3717,6 +3726,9 @@ impl Escrow {
             .total_amount
             .checked_sub(unpaid)
             .ok_or(EscrowError::ArithmeticOverflow)?;
+        if c.status == ContractStatus::Created && c.funded_amount == c.total_amount {
+            transition(&mut c, ContractStatus::Funded)?;
+        }
         mark_reclaimed(&env, id, index);
         sub_liability(&env, &c.token, refund)?;
 
@@ -3751,7 +3763,7 @@ impl Escrow {
         check_invariants(&c);
         save(&env, &c);
         env.events()
-            .publish((symbol_short!("reclaim"), id), (index, refund));
+            .publish((symbol_short!("reclaim"), id), (index, refund, c.status));
         Ok(())
     }
 
