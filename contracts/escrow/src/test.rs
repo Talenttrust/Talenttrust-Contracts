@@ -13319,3 +13319,83 @@ fn change_order_due_undated_escrow_plain_and_empty_dates() {
     s.escrow.accept_change_order(&id);
     assert_eq!(s.escrow.get_milestone_due(&id, &2), None);
 }
+
+
+#[test]
+fn extend_escrows_ttl_extends_live_compacted_and_skips_unknown() {
+    let s = setup();
+    let live = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&live, &(40 * U));
+    let compacted = compacted_escrow(&s);
+
+    s.env.ledger().set_sequence_number(QUIET);
+    assert!(escrow_ttl(&s, live) < PERSISTENT_TTL_THRESHOLD);
+    let before_compacted = s
+        .env
+        .as_contract(&s.escrow.address, || {
+            use soroban_sdk::testutils::storage::Persistent as _;
+            s.env.storage().persistent().get_ttl(&DataKey::Receipt(compacted))
+        });
+    assert!(before_compacted < PERSISTENT_TTL_THRESHOLD);
+
+    let ids = vec![&s.env, live, compacted, 9_999u64];
+    let extended = s.escrow.extend_escrows_ttl(&ids);
+    assert_eq!(extended, 2);
+
+    assert!(escrow_ttl(&s, live) >= PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &DataKey::FundBy(live)) >= PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &DataKey::Funders(live)) >= PERSISTENT_TTL_THRESHOLD);
+    let receipt_ttl = s
+        .env
+        .as_contract(&s.escrow.address, || {
+            use soroban_sdk::testutils::storage::Persistent as _;
+            s.env.storage().persistent().get_ttl(&DataKey::Receipt(compacted))
+        });
+    assert!(receipt_ttl >= PERSISTENT_TTL_THRESHOLD);
+    assert!(instance_ttl(&s) >= PERSISTENT_TTL_THRESHOLD);
+}
+
+#[test]
+fn extend_escrows_ttl_rejects_more_than_50_ids() {
+    let s = setup();
+    let mut ids = Vec::new(&s.env);
+    for i in 0..(MAX_MIGRATE_BATCH + 1) {
+        ids.push_back(i as u64);
+    }
+    assert_eq!(
+        s.escrow.try_extend_escrows_ttl(&ids),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+}
+
+#[test]
+fn extend_escrows_ttl_cost_for_50_ids() {
+    let s = setup();
+    let mut ids = Vec::new(&s.env);
+    for _ in 0..50u32 {
+        let id = s.escrow.create_contract(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 100 * U],
+        );
+        ids.push_back(id);
+    }
+
+    s.env.ledger().set_sequence_number(QUIET);
+    s.env.cost_estimate().budget().reset_unlimited();
+    let extended = s.escrow.extend_escrows_ttl(&ids);
+    assert_eq!(extended, 50);
+    let res = s.env.cost_estimate().resources();
+    // Keep cost visible in test output for review.
+    std::println!(
+        "extend_escrows_ttl(50) cpu_instructions={} mem_bytes={}",
+        res.instructions,
+        res.mem_bytes
+    );
+}
