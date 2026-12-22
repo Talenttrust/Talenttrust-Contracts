@@ -1,4 +1,20 @@
 # Escrow indexer schema
+| `(1, "chg_prop", id)` | `ChangeOrderProposedEvent { added, added_total }` |
+| `(1, "chg_ord", id)` | `ChangeOrderAcceptedEvent { added, added_total }` |
+| `(1, "chg_rej", id)` | `ChangeOrderRejectedEvent { id }` |
+| `(1, "m_due", id)` | `MilestoneDueEvent { dates }` |
+| `(1, "reclaim", id)` | `MilestoneReclaimedEvent { index, refund }` |
+| `(1, "payout", id)` | `PayoutAddressEvent { previous, payout }` |
+| `(1, "team", id)` | `TeamSplitEvent { payees }` |
+| `(1, "seq", id)` | `SequentialEvent { sequential }` |
+| `(1, "frozen", id)` | `FrozenEvent { reason }` |
+| `(1, "unfrozen", id)` | `UnfrozenEvent { id }` |
+| `(1, "compact", id)` | `CompactedEvent { id }` |
+| `(1, "migrated")` | `MigratedEvent { migrated }` |
+| `(1, "rep_cli", id)` | `ClientRatingEvent { client, rating }` |
+| `(1, "rep_void", id)` | `RatingVoidedEvent { freelancer, rating, reason }` |
+| `(1, "voted", id)` | `PanelVoteEvent { member, freelancer_bps }` |
+| `(1, "vote", id)` | `PanelVoteTallyEvent { voter, freelancer_bps }` |
 
 This page is for indexer authors. It lists every event the escrow contract
 publishes, the payload each one carries, and how to backfill state with the
