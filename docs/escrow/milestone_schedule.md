@@ -12,6 +12,7 @@ unchanged. Due dates and reclaim flags live in side entries, exactly like
 |---|---|---|
 | `DataKey::MilestoneDue(id)` | `Vec<u64>` | Ledger timestamps, index-aligned with the escrow's milestones |
 | `DataKey::MilestoneReclaimed(id, index)` | `bool` | Set once the client reclaimed that milestone |
+| `DataKey::ChangeOrderDue(id)` | `Vec<u64>` | Proposed dates for a pending change order's appended milestones |
 
 The side entries are created lazily; an escrow without a `MilestoneDue` entry
 has no deadlines and can never have a milestone reclaimed.
@@ -93,3 +94,12 @@ reclaim_overdue(id, 0)
 monotonicity validation, client-only authorization, the not-yet-due and
 submitted rejections, partial payments, pro-rata sponsor refunds, pause /
 freeze / stream gating and TTL extension.
+
+### `propose_change_order_with_due(env, id, amounts, due_dates)`
+
+Like `propose_change_order`, carrying deadlines for appended milestones.
+Escrows with a schedule need exactly one strictly increasing date per appended
+milestone, later than the last existing date; escrows without a schedule need
+empty `due_dates`; otherwise `InvalidMetadata`. Acceptance appends the dates
+to `MilestoneDue`; rejection, acceptance and compaction remove
+`ChangeOrderDue`, and `extend_escrow_ttl` keeps it alive.
