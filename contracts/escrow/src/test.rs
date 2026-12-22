@@ -13041,6 +13041,10 @@ fn contract_doc_matches_source_entrypoints() {
         assert!(DOC.contains(type_name), "undocumented type: {type_name}");
     }
 
+        | DataKey::Evidence(_)
+        | DataKey::Approvers(_)
+        | DataKey::ApprovalThreshold(_)
+        | DataKey::Approvals(_, _) => {}
     // Every entrypoint and event emitter declared in lib.rs is documented.
     for line in SRC.lines() {
         let Some(rest) = line.strip_prefix("    pub fn ") else {
@@ -15505,3 +15509,358 @@ fn payout_team_payout_allowed_after_team_split_overwritten_with_empty() {
     assert!(s.escrow.try_set_payout_address(&id_b, &payout_addr).is_ok());
 }
 
+
+// ---------------------------------------------------------------------------
+// M-of-N release approvers
+// ---------------------------------------------------------------------------
+
+fn approver_escrow(s: &Setup, approvers: &Vec<Address>, threshold: u32, sequential: bool) -> u64 {
+    let amounts = vec![&s.env, 100 * U, 200 * U];
+    let id = if sequential {
+        s.escrow
+            .create_contract_sequential(&s.client, &s.freelancer, &s.token.address, &amounts)
+    } else {
+        s.escrow
+            .create_contract(&s.client, &s.freelancer, &s.token.address, &amounts)
+    };
+    s.escrow.set_approvers(&id, approvers, &threshold);
+    id
+}
+
+#[test]
+fn approvers_invalid_configs_rejected() {
+    let s = setup();
+    let a = Address::generate(&s.env);
+    let b = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+
+    // Empty list.
+    assert_eq!(
+        s.escrow.try_set_approvers(&id, &vec![&s.env], &1),
+        Err(Ok(EscrowError::InvalidPanel))
+    );
+    // threshold == 0.
+    assert_eq!(
+        s.escrow
+            .try_set_approvers(&id, &vec![&s.env, a.clone(), b.clone()], &0),
+        Err(Ok(EscrowError::InvalidPanel))
+    );
+    // threshold > len.
+    assert_eq!(
+        s.escrow
+            .try_set_approvers(&id, &vec![&s.env, a.clone(), b.clone()], &3),
+        Err(Ok(EscrowError::InvalidPanel))
+    );
+    // len > 7.
+    let mut too_many = Vec::new(&s.env);
+    for _ in 0..8 {
+        too_many.push_back(Address::generate(&s.env));
+    }
+    assert_eq!(
+        s.escrow.try_set_approvers(&id, &too_many, &2),
+        Err(Ok(EscrowError::InvalidPanel))
+    );
+    // Duplicate approver.
+    assert_eq!(
+        s.escrow
+            .try_set_approvers(&id, &vec![&s.env, a.clone(), a.clone()], &2),
+        Err(Ok(EscrowError::InvalidPanel))
+    );
+    // Freelancer cannot approve.
+    assert_eq!(
+        s.escrow
+            .try_set_approvers(&id, &vec![&s.env, s.freelancer.clone(), b.clone()], &2),
+        Err(Ok(EscrowError::InvalidPanel))
+    );
+    // The contract itself cannot approve.
+    assert_eq!(
+        s.escrow
+            .try_set_approvers(&id, &vec![&s.env, s.escrow.address.clone(), b.clone()], &2),
+        Err(Ok(EscrowError::InvalidPanel))
+    );
+    // Nothing was stored by rejected configs.
+    assert!(s.escrow.get_approvers(&id).is_empty());
+    assert_eq!(s.escrow.get_approval_threshold(&id), 0);
+
+    // Seven is the maximum and is accepted.
+    let seven = vec![
+        &s.env,
+        Address::generate(&s.env),
+        Address::generate(&s.env),
+        Address::generate(&s.env),
+        Address::generate(&s.env),
+        a.clone(),
+        Address::generate(&s.env),
+        b.clone(),
+    ];
+    s.escrow.set_approvers(&id, &seven, &7);
+    assert_eq!(s.escrow.get_approvers(&id).len(), 7);
+    assert_eq!(s.escrow.get_approval_threshold(&id), 7);
+
+    // Only while Created and before any deposit.
+    let id2 = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id2, &(10 * U));
+    assert_eq!(
+        s.escrow.try_set_approvers(&id2, &vec![&s.env, a.clone(), b.clone()], &2),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    // A partially funded escrow still reports Created but has a deposit.
+    assert_eq!(s.escrow.get_contract(&id2).status, ContractStatus::Created);
+    // Once Funded it is also rejected.
+    let id3 = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id3, &(100 * U));
+    assert_eq!(
+        s.escrow.try_set_approvers(&id3, &vec![&s.env, a.clone(), b.clone()], &2),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
+fn approvers_below_threshold_pays_nothing_and_duplicates_do_not_count() {
+    let s = setup();
+    let a = Address::generate(&s.env);
+    let b = Address::generate(&s.env);
+    let id = approver_escrow(&s, &vec![&s.env, a.clone(), b.clone()], 2, false);
+    s.escrow.deposit_funds(&id, &(300 * U));
+
+    // Outsiders cannot approve.
+    let outsider = Address::generate(&s.env);
+    assert_eq!(
+        s.escrow.try_approve_release(&id, &0, &outsider),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // First approval is below threshold: nothing is paid.
+    s.escrow.approve_release(&id, &0, &a);
+    assert_eq!(s.escrow.get_approvals(&id, &0).len(), 1);
+    assert_eq!(s.token.balance(&s.freelancer), 0);
+    assert_eq!(s.escrow.get_milestone_paid(&id, &0), 0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+
+    // A repeat approval from the same approver does not count twice or pay.
+    s.escrow.approve_release(&id, &0, &a);
+    assert_eq!(s.escrow.get_approvals(&id, &0).len(), 1);
+    assert_eq!(s.token.balance(&s.freelancer), 0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+
+    // Second distinct approver reaches the threshold and pays exactly once.
+    s.escrow.approve_release(&id, &0, &b);
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+    assert_eq!(s.escrow.get_milestone_paid(&id, &0), 100 * U);
+    assert_eq!(s.escrow.get_contract(&id).released_amount, 100 * U);
+    assert!(s.escrow.get_approvals(&id, &0).is_empty());
+
+    // Further approvals for the already-paid milestone are rejected.
+    assert_eq!(
+        s.escrow.try_approve_release(&id, &0, &a),
+        Err(Ok(EscrowError::MilestoneAlreadyReleased))
+    );
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+    assert_eq!(s.escrow.get_contract(&id).released_amount, 100 * U);
+
+    // The next milestone starts with a clean approval slate and completes.
+    s.escrow.approve_release(&id, &1, &b);
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+    s.escrow.approve_release(&id, &1, &a);
+    assert_eq!(s.token.balance(&s.freelancer), 300 * U);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Completed);
+}
+
+#[test]
+fn approvers_direct_releases_rejected_and_claim_unaffected() {
+    let s = setup();
+    let a = Address::generate(&s.env);
+    let b = Address::generate(&s.env);
+
+    // Escrow without approvers: approve_release is unauthorized.
+    let plain = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&plain, &(100 * U));
+    assert_eq!(
+        s.escrow.try_approve_release(&plain, &0, &a),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    let id = approver_escrow(&s, &vec![&s.env, a.clone(), b.clone()], 2, false);
+    s.escrow.deposit_funds(&id, &(300 * U));
+    assert_eq!(
+        s.escrow.try_release_milestone(&id, &0),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        s.escrow.try_release_partial(&id, &0, &(10 * U)),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        s.escrow.try_release_milestones(&id, &vec![&s.env, 0u32, 1u32]),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(s.token.balance(&s.freelancer), 0);
+
+    // Freelancer submit + claim after the review window is unaffected.
+    s.escrow.submit_milestone(&id, &0);
+    let now = s.env.ledger().timestamp();
+    s.env
+        .ledger()
+        .set_timestamp(now + DEFAULT_REVIEW_WINDOW_SECS + 1);
+    s.escrow.claim_milestone(&id, &0);
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+    assert_eq!(s.escrow.get_contract(&id).released_amount, 100 * U);
+}
+
+#[test]
+fn approvers_sequential_order_fee_and_team_split_apply() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    let teammate = Address::generate(&s.env);
+    set_fee_timelocked(&s, 100, &treasury);
+
+    let a = Address::generate(&s.env);
+    let b = Address::generate(&s.env);
+    let id = approver_escrow(&s, &vec![&s.env, a.clone(), b.clone()], 2, true);
+    let split = vec![
+        &s.env,
+        (s.freelancer.clone(), 6_000u32),
+        (teammate.clone(), 4_000u32),
+    ];
+    s.escrow.set_team_split(&id, &split);
+    s.escrow.deposit_funds(&id, &(300 * U));
+
+    // Out-of-order approval is rejected and records nothing.
+    assert_eq!(
+        s.escrow.try_approve_release(&id, &1, &a),
+        Err(Ok(EscrowError::OutOfOrder))
+    );
+    assert!(s.escrow.get_approvals(&id, &1).is_empty());
+
+    // Milestone 0: 100*U, 1% fee to treasury, 60/40 split of the net.
+    s.escrow.approve_release(&id, &0, &a);
+    s.escrow.approve_release(&id, &0, &b);
+    let fee0 = mul_bps(100 * U, 100);
+    let net0 = 100 * U - fee0;
+    assert_eq!(s.token.balance(&treasury), fee0);
+    assert_eq!(s.token.balance(&s.freelancer), mul_bps(net0, 6_000));
+    assert_eq!(s.token.balance(&teammate), net0 - mul_bps(net0, 6_000));
+
+    // Milestone 1 now releases through approvals too.
+    s.escrow.approve_release(&id, &1, &b);
+    s.escrow.approve_release(&id, &1, &a);
+    let fee1 = mul_bps(200 * U, 100);
+    let net1 = 200 * U - fee1;
+    let fee_total = fee0 + fee1;
+    let teammate_total = (net0 - mul_bps(net0, 6_000)) + (net1 - mul_bps(net1, 6_000));
+    assert_eq!(s.token.balance(&treasury), fee_total);
+    assert_eq!(s.token.balance(&teammate), teammate_total);
+    assert_eq!(
+        s.token.balance(&s.freelancer),
+        mul_bps(net0, 6_000) + mul_bps(net1, 6_000)
+    );
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Completed);
+}
+
+#[test]
+fn approvers_cleared_on_dispute_and_events_versioned() {
+    let s = setup();
+    let a = Address::generate(&s.env);
+    let b = Address::generate(&s.env);
+    let id = approver_escrow(&s, &vec![&s.env, a.clone(), b.clone()], 2, false);
+
+    // Approvers-set event uses the versioned topic.
+    let set_ev = s.env.events().all().last().unwrap();
+    assert_eq!(set_ev.0, s.escrow.address);
+    assert_eq!(
+        u32::try_from_val(&s.env, &set_ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &set_ev.1.get(1).unwrap()).unwrap(),
+        symbol_short!("approvers")
+    );
+    let payload: ApproversSetEvent = TryFromVal::try_from_val(&s.env, &set_ev.2).unwrap();
+    assert_eq!(payload, ApproversSetEvent { count: 2, threshold: 2 });
+
+    s.escrow.deposit_funds(&id, &(300 * U));
+
+    // Approval event uses the versioned topic and reports progress.
+    s.escrow.approve_release(&id, &0, &a);
+    let ev = s.env.events().all().last().unwrap();
+    assert_eq!(ev.0, s.escrow.address);
+    assert_eq!(
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
+        symbol_short!("approval")
+    );
+    let payload: ApprovalEvent = TryFromVal::try_from_val(&s.env, &ev.2).unwrap();
+    assert_eq!(
+        payload,
+        ApprovalEvent {
+            index: 0,
+            approver: a.clone(),
+            approvals: 1,
+            threshold: 2,
+        }
+    );
+    assert_eq!(s.escrow.get_approvals(&id, &0).len(), 1);
+
+    // Opening a dispute clears pending approvals.
+    open_dispute_bonded(&s, &id, &s.client);
+    assert!(s.escrow.get_approvals(&id, &0).is_empty());
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Disputed);
+    assert_eq!(
+        s.escrow.try_approve_release(&id, &0, &b),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+
+    // Set approvers only before deposit: already covered elsewhere; the config
+    // itself stays readable.
+    assert_eq!(s.escrow.get_approvers(&id).len(), 2);
+    assert_eq!(s.escrow.get_approval_threshold(&id), 2);
+}
+
+#[test]
+fn approvers_ttl_extension_and_compaction_reclaim_keys() {
+    let s = setup();
+    let a = Address::generate(&s.env);
+    let b = Address::generate(&s.env);
+    let id = approver_escrow(&s, &vec![&s.env, a.clone(), b.clone()], 2, false);
+    s.escrow.deposit_funds(&id, &(300 * U));
+    s.escrow.approve_release(&id, &0, &a);
+    // Extending TTL covers the approver config and pending approval keys.
+    s.escrow.extend_escrow_ttl(&id);
+
+    // Approval that reaches threshold releases milestone 0; then approve
+    // milestone 1 to complete the escrow and compact it.
+    s.escrow.approve_release(&id, &0, &b);
+    s.escrow.approve_release(&id, &1, &a);
+    s.escrow.approve_release(&id, &1, &b);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Completed);
+    s.escrow.issue_reputation(&id, &5);
+    s.escrow.compact_escrow(&id);
+    assert!(s.escrow.get_receipt(&id).is_some());
+    assert!(s.escrow.get_approvers(&id).is_empty());
+    assert_eq!(s.escrow.get_approval_threshold(&id), 0);
+    assert!(s.escrow.get_approvals(&id, &0).is_empty());
+    assert!(s.escrow.get_approvals(&id, &1).is_empty());
+}
