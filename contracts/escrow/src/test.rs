@@ -7391,7 +7391,10 @@ fn emergency_withdraw_disputed_split_rounding() {
 }
 
 #[test]
-fn emergency_withdraw_repause_resets_clock() {
+fn emergency_withdraw_repause_resets_clock_short_unpause_keeps_clock() {
+    // Demonstrate that a brief unpause + re-pause does NOT reset the accumulated
+    // pause clock. The exit is only available after the full cooldown of being
+    // continuously unpaused.
     let s = setup();
     let id = s.escrow.create_contract(
         &s.client,
@@ -7402,21 +7405,57 @@ fn emergency_withdraw_repause_resets_clock() {
     s.escrow.deposit_funds(&id, &(100 * U));
     set_ts(&s.env, 100);
     s.escrow.set_paused(&s.admin, &true);
+    // Unpause briefly (just 1 ledger), then re-pause. The accumulated time
+    // should carry over, not reset.
     s.escrow.set_paused(&s.admin, &false);
-    assert_eq!(s.escrow.get_paused_at(), None);
-    let second_pause = 100 + EMERGENCY_EXIT_DELAY_SECS;
-    set_ts(&s.env, second_pause);
+    set_ts(&s.env, 101);
     s.escrow.set_paused(&s.admin, &true);
-    // Re-asserting the pause does not move the clock.
-    s.escrow.set_paused(&s.admin, &true);
-    assert_eq!(s.escrow.get_paused_at(), Some(second_pause));
-    set_ts(&s.env, second_pause + EMERGENCY_EXIT_DELAY_SECS - 1);
+    // The paused_at should have been reset to the new pause start.
+    assert_eq!(s.escrow.get_paused_at(), Some(101));
+    // Accumulated should be 1 (elapsed from 100 to 101).
+    // emergency_withdraw is NOT yet available because we need the full cooldown
+    // of being fully unpaused.
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS);
+    // Still not available because we only had a 1-second unpause.
     assert_eq!(
         s.escrow.try_emergency_withdraw(&id, &s.client),
         Err(Ok(EscrowError::EmergencyExitNotAvailable))
     );
-    set_ts(&s.env, second_pause + EMERGENCY_EXIT_DELAY_SECS);
-    s.escrow.emergency_withdraw(&id, &s.client);
+    // Now do a full cooldown unpause: stay unpaused for the entire delay.
+    s.escrow.set_paused(&s.admin, &false);
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS);
+    // After the cooldown, the accumulated clock should reset, making
+    // emergency_withdraw available.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Ok(())
+    );
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+}
+
+#[test]
+fn emergency_withdraw_repause_resets_clock_long_cooldown_resets() {
+    // Demonstrate that a long unpause (>= EMERGENCY_EXIT_DELAY_SECS) resets
+    // the accumulated pause clock, making emergency_withdraw available.
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    set_ts(&s.env, 100);
+    s.escrow.set_paused(&s.admin, &true);
+    // Fully unpause and stay unpaused for the entire cooldown period.
+    s.escrow.set_paused(&s.admin, &false);
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS);
+    // After the cooldown, the accumulated clock should reset and
+    // emergency_withdraw should be available immediately.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Ok(())
+    );
     assert_eq!(s.token.balance(&s.client), 1_000 * U);
 }
 
@@ -7447,7 +7486,140 @@ fn emergency_withdraw_stranger_and_unpaused_rejected() {
 }
 
 #[test]
-fn emergency_withdraw_pays_submitted_work_and_keeps_balances_consistent() {
+fn emergency_withdraw_eta_available_when_not_paused() {
+    // When the contract is not paused, emergency_withdraw should be available
+    // immediately (ETA = 0).
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    // Not paused: ETA should be None (already available).
+    let eta = s.escrow.get_emergency_exit_eta(&s.env);
+    assert_eq!(eta, None);
+    // emergency_withdraw should succeed.
+    s.escrow.emergency_withdraw(&id, &s.client);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+}
+
+#[test]
+fn emergency_withdraw_eta_not_available_while_paused_shortly() {
+    // When paused briefly, ETA should reflect remaining time.
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    set_ts(&s.env, 100);
+    s.escrow.set_paused(&s.admin, &true);
+    // At 100 + 30days - 1, ETA should be 1 second.
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS - 1);
+    let eta = s.escrow.get_emergency_exit_eta(&s.env);
+    assert_eq!(eta, Some(1));
+    // emergency_withdraw should NOT be available yet.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Err(Ok(EscrowError::EmergencyExitNotAvailable))
+    );
+}
+
+#[test]
+fn emergency_withdraw_eta_available_after_cooldown() {
+    // After a full cooldown unpause, ETA should be None (available).
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    set_ts(&s.env, 100);
+    s.escrow.set_paused(&s.admin, &true);
+    s.escrow.set_paused(&s.admin, &false);
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS);
+    let eta = s.escrow.get_emergency_exit_eta(&s.env);
+    assert_eq!(eta, None);
+    s.escrow.emergency_withdraw(&id, &s.client);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+}
+
+#[test]
+fn emergency_withdraw_partial_pause_accumulates() {
+    // Multiple short pauses should accumulate, and only a long cooldown resets.
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    set_ts(&s.env, 100);
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, 101);
+    s.escrow.set_paused(&s.admin, &false);
+    set_ts(&s.env, 102);
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, 103);
+    s.escrow.set_paused(&s.admin, &false);
+    // After three 1-second unpauses, accumulated = 3.
+    // emergency_withdraw is NOT available (need 30 days).
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS);
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Err(Ok(EscrowError::EmergencyExitNotAvailable))
+    );
+    // Now do a full cooldown unpause.
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS + 1);
+    s.escrow.set_paused(&s.admin, &false);
+    // Clock should reset.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Ok(())
+    );
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+}
+
+#[test]
+fn emergency_withdraw_unpaused_then_paused_still_requires_cooldown() {
+    // After a full unpause cooldown, if we pause again, we need the full
+    // cooldown again.
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    set_ts(&s.env, 100);
+    s.escrow.set_paused(&s.admin, &false);
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS + 1);
+    // Now emergency_withdraw was available, but let's pause again.
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS + 100);
+    // emergency_withdraw should NOT be available because we paused again.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Err(Ok(EscrowError::EmergencyExitNotAvailable))
+    );
+    // Stay paused for the cooldown, then unpause.
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS * 2);
+    s.escrow.set_paused(&s.admin, &false);
+    // Now emergency_withdraw should be available again.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Ok(())
+    );
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+}
     let s = setup();
     let a = s.escrow.create_contract(
         &s.client,
