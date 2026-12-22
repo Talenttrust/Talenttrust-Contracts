@@ -9967,7 +9967,6 @@ fn withdraw_deposit_blocked_in_non_created_frozen_and_paused_states() {
         | DataKey::Evidence(_)
         | DataKey::StreamCliff(_) => {}
         ("DataKey::StreamCliff", DataKey::StreamCliff(1), "AAAAEAAAAAEAAAACAAAADwAAAAtTdHJlYW1DbGlmZgAAAAAFAAAAAAAAAAE="),
-
 // ---------------------------------------------------------------------------
 // Admin token allowlist
 // ---------------------------------------------------------------------------
