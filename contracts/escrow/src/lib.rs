@@ -6,6 +6,9 @@
 //! 3. The client funds the escrow with `deposit_funds` (real token transfer into the contract).
 //! 4. The client approves work with `release_milestone`, paying the freelancer per milestone.
 //! 5. Either party may `open_dispute`; the admin settles with `resolve_dispute`.
+//!    A single contested deliverable can instead be locked with
+//!    `open_milestone_dispute` and settled with `resolve_milestone_dispute`,
+//!    leaving the other milestones fully operational.
 //! 6. The client can `cancel_contract` before completion to recover unreleased funds.
 //! 7. After completion the client may `issue_reputation` for the freelancer.
 //! 8. The client may `pay_bonus` directly to the freelancer (tip/bonus).
@@ -488,6 +491,28 @@ pub struct EvidenceEvent {
     pub submitted_at: u64,
 }
 
+/// `(1, "mdisp", id)` — a party opened a milestone-scoped dispute.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneDisputeEvent {
+    pub index: u32,
+    pub opener: Address,
+    pub remaining: i128,
+    pub bond: i128,
+}
+
+/// `(1, "mres", id)` — a milestone-scoped dispute was settled.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneResolvedEvent {
+    pub index: u32,
+    pub freelancer_bps: u32,
+    pub to_freelancer: i128,
+    pub to_client: i128,
+    pub bond: i128,
+    pub bond_recipient: Address,
+}
+
 /// A pending two-party mutual settlement proposal.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -644,6 +669,9 @@ enum DataKey {
     MaxOpenEscrows,
     /// Dispute evidence `(submitter, hash, submitted_at)` in submission order.
     Evidence(u64),
+    /// Open milestone-scoped dispute `(opener, remaining, bond)` locking a
+    /// single milestone; see `open_milestone_dispute`.
+    MilestoneDispute(u64, u32),
 }
 
 #[contract]
@@ -1344,6 +1372,47 @@ fn mark_reclaimed(env: &Env, id: u64, index: u32) {
         .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
 }
 
+/// Open milestone-scoped dispute record `(opener, remaining, bond)` for one
+/// milestone, if that milestone is currently locked by a dispute.
+fn milestone_dispute(env: &Env, id: u64, index: u32) -> Option<(Address, i128, i128)> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::MilestoneDispute(id, index))
+}
+
+fn set_milestone_dispute(
+    env: &Env,
+    id: u64,
+    index: u32,
+    opener: Address,
+    remaining: i128,
+    bond: i128,
+) {
+    let key = DataKey::MilestoneDispute(id, index);
+    env.storage()
+        .persistent()
+        .set(&key, &(opener, remaining, bond));
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+}
+
+/// Removes a milestone-scoped dispute record once it has been settled.
+fn clear_milestone_dispute(env: &Env, id: u64, index: u32) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::MilestoneDispute(id, index));
+}
+
+/// Fails while a milestone-scoped dispute is open on `index`. The error enum is
+/// at the 50-case Soroban limit, so the milestone lock reuses `InvalidStatus`.
+fn require_no_milestone_dispute(env: &Env, id: u64, index: u32) -> Result<(), EscrowError> {
+    if milestone_dispute(env, id, index).is_some() {
+        return Err(EscrowError::InvalidStatus);
+    }
+    Ok(())
+}
+
 /// Unpaid amount still backing submitted (not yet released) milestones. These
 /// funds are committed to the freelancer and are never refunded by a cancel.
 fn submitted_backing(env: &Env, c: &EscrowContract) -> Result<i128, EscrowError> {
@@ -1351,6 +1420,29 @@ fn submitted_backing(env: &Env, c: &EscrowContract) -> Result<i128, EscrowError>
     for (i, m) in c.milestones.iter().enumerate() {
         let index = i as u32;
         if !m.released && submitted_at(env, c.id, index).is_some() {
+            let remaining = m.amount - milestone_paid(env, c.id, index);
+            total = total
+                .checked_add(remaining)
+                .ok_or(EscrowError::ArithmeticOverflow)?;
+        }
+    }
+    Ok(total)
+}
+
+/// Funds backing milestones that must stay in escrow after a cancel or an
+/// emergency exit: every unreleased milestone that the freelancer submitted or
+/// that is locked by an open milestone-scoped dispute. A milestone that is both
+/// submitted and disputed is counted once.
+fn locked_backing(env: &Env, c: &EscrowContract) -> Result<i128, EscrowError> {
+    let mut total: i128 = 0;
+    for (i, m) in c.milestones.iter().enumerate() {
+        let index = i as u32;
+        if m.released {
+            continue;
+        }
+        let locked = submitted_at(env, c.id, index).is_some()
+            || milestone_dispute(env, c.id, index).is_some();
+        if locked {
             let remaining = m.amount - milestone_paid(env, c.id, index);
             total = total
                 .checked_add(remaining)
@@ -2303,16 +2395,22 @@ impl Escrow {
         let to_freelancer = if c.status == ContractStatus::Disputed {
             held / 2
         } else {
-            let committed = submitted_backing(&env, &c)?.min(held);
+            let committed = locked_backing(&env, &c)?.min(held);
             if committed > 0 {
-                // Submitted milestones are treated as delivered: mark them released.
+                // Submitted milestones are treated as delivered, and milestones
+                // locked by a scoped dispute are settled on the freelancer side
+                // of the emergency split: both are marked released.
                 for i in 0..c.milestones.len() {
                     let mut m = c.milestones.get(i).unwrap();
-                    if !m.released && submitted_at(&env, id, i).is_some() {
+                    if !m.released
+                        && (submitted_at(&env, id, i).is_some()
+                            || milestone_dispute(&env, id, i).is_some())
+                    {
                         m.released = true;
                         c.milestones.set(i, m);
                         clear_submitted(&env, id, i);
                         clear_milestone_paid(&env, id, i);
+                        clear_milestone_dispute(&env, id, i);
                     }
                 }
             }
@@ -2835,6 +2933,8 @@ impl Escrow {
         if m.released || is_reclaimed(&env, id, index) {
             return Err(EscrowError::MilestoneAlreadyReleased);
         }
+        // A milestone-scoped dispute locks only this index.
+        require_no_milestone_dispute(&env, id, index)?;
         // Sequential escrows pay strictly in order, also through the claim path.
         // After a cancel the order no longer applies: submitted work stays claimable.
         if c.status == ContractStatus::Funded
@@ -2933,6 +3033,8 @@ impl Escrow {
         if m.released || is_reclaimed(&env, id, index) {
             return Err(EscrowError::MilestoneAlreadyReleased);
         }
+        // A milestone-scoped dispute locks only this index.
+        require_no_milestone_dispute(&env, id, index)?;
         if is_sequential(&env, id) && first_unreleased(&c) != Some(index) {
             return Err(EscrowError::OutOfOrder);
         }
@@ -2993,6 +3095,8 @@ impl Escrow {
         if m.released || is_reclaimed(&env, id, index) {
             return Err(EscrowError::MilestoneAlreadyReleased);
         }
+        // A milestone-scoped dispute locks only this index.
+        require_no_milestone_dispute(&env, id, index)?;
         if is_sequential(&env, id) && first_unreleased(&c) != Some(index) {
             return Err(EscrowError::OutOfOrder);
         }
@@ -3085,6 +3189,8 @@ impl Escrow {
             if m.released || is_reclaimed(&env, id, index) {
                 return Err(EscrowError::MilestoneAlreadyReleased);
             }
+            // Batch releases reject a milestone locked by a scoped dispute.
+            require_no_milestone_dispute(&env, id, index)?;
             let remaining = m.amount - milestone_paid(&env, id, index);
             paid_now.push_back(remaining);
             total = total
@@ -3336,6 +3442,235 @@ impl Escrow {
             return Err(EscrowError::InvalidSplit);
         }
         settle(&env, c, freelancer_bps, Some(bond_to_opener), true)
+    }
+
+    /// Either party locks a single milestone with a scoped dispute. Unlike
+    /// `open_dispute` (which freezes the whole escrow), only the disputed
+    /// milestone is locked: every other milestone keeps flowing through
+    /// `release_milestone`, `release_partial`, `release_milestones`,
+    /// `claim_milestone` and `reclaim_overdue`. The escrow itself stays
+    /// `Funded`.
+    ///
+    /// The opener posts a refundable bond scaled to the milestone's unpaid
+    /// amount (`dispute_bond(remaining)`); the bond joins the token liability
+    /// until the dispute is resolved. Opening requires an unreleased,
+    /// unreclaimed milestone whose unpaid amount is fully covered by held
+    /// funds. Emits `(1, "mdisp", id) -> MilestoneDisputeEvent`.
+    pub fn open_milestone_dispute(
+        env: Env,
+        id: u64,
+        index: u32,
+        caller: Address,
+    ) -> Result<(), EscrowError> {
+        require_not_paused(&env, PAUSE_DISPUTE)?;
+        let c = load(&env, id)?;
+        require_not_frozen(&env, id)?;
+        caller.require_auth();
+        if caller != c.client && caller != c.freelancer {
+            return Err(EscrowError::Unauthorized);
+        }
+        if c.status != ContractStatus::Funded {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let m = c
+            .milestones
+            .get(index)
+            .ok_or(EscrowError::MilestoneNotFound)?;
+        if m.released || is_reclaimed(&env, id, index) {
+            return Err(EscrowError::MilestoneAlreadyReleased);
+        }
+        // The error enum is at the Soroban 50-case cap, so a second dispute on
+        // the same milestone reuses the duplicate-entry code.
+        if milestone_dispute(&env, id, index).is_some() {
+            return Err(EscrowError::DuplicateIndex);
+        }
+        let remaining = m
+            .amount
+            .checked_sub(milestone_paid(&env, id, index))
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        if remaining <= 0 {
+            return Err(EscrowError::InvalidAmount);
+        }
+        let held = c
+            .funded_amount
+            .checked_sub(c.released_amount)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        if held < remaining {
+            return Err(EscrowError::InsufficientFunds);
+        }
+        let bond = dispute_bond(remaining);
+        transfer_checked(
+            &env,
+            &c.token,
+            &caller,
+            &env.current_contract_address(),
+            bond,
+        )?;
+        set_milestone_dispute(&env, id, index, caller.clone(), remaining, bond);
+        add_liability(&env, &c.token, bond)?;
+        #[cfg(any(test, debug_assertions))]
+        assert_solvent(&env, &c.token);
+        // Deliberately no status transition: the escrow stays `Funded`.
+
+        let outcome_key = DataKey::Outcomes(caller.clone());
+        let mut caller_outcomes: Outcomes = env
+            .storage()
+            .persistent()
+            .get(&outcome_key)
+            .unwrap_or_default();
+        caller_outcomes.disputes_opened = caller_outcomes
+            .disputes_opened
+            .checked_add(1)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        env.storage()
+            .persistent()
+            .set(&outcome_key, &caller_outcomes);
+        env.storage().persistent().extend_ttl(
+            &outcome_key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND,
+        );
+
+        events::milestone_dispute(&env, &c, index, &caller, remaining, bond);
+        Ok(())
+    }
+
+    /// Settles one milestone-scoped dispute. The caller must hold the
+    /// `Resolver` role (the admin holds it implicitly) and must not be a party
+    /// to the escrow, exactly like `resolve_dispute`. `freelancer_bps`
+    /// (0..=10000) of the disputed milestone's remaining amount is paid to the
+    /// freelancer side via `pay_out`, and the rest is refunded to the funders
+    /// with `refund_funders_shrink`. Only that milestone is marked settled; the
+    /// bond is returned to the opener when `bond_to_opener` is true and to the
+    /// counterparty otherwise. The escrow completes only when every milestone
+    /// is settled. Emits `(1, "mres", id) -> MilestoneResolvedEvent`.
+    pub fn resolve_milestone_dispute(
+        env: Env,
+        caller: Address,
+        id: u64,
+        index: u32,
+        freelancer_bps: u32,
+        bond_to_opener: bool,
+    ) -> Result<(), EscrowError> {
+        caller.require_auth();
+        if !holds_role(&env, Role::Resolver, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+        let mut c = load(&env, id)?;
+        if caller == c.client || caller == c.freelancer {
+            return Err(EscrowError::Unauthorized);
+        }
+        // A cancelled escrow can still carry an unresolved milestone dispute:
+        // its locked amount was kept in escrow by `cancel_contract`.
+        if !matches!(c.status, ContractStatus::Funded | ContractStatus::Cancelled) {
+            return Err(EscrowError::InvalidStatus);
+        }
+        if freelancer_bps as i128 > BPS_DENOMINATOR {
+            return Err(EscrowError::InvalidSplit);
+        }
+        let (opener, remaining, bond) = milestone_dispute(&env, id, index)
+            .ok_or(EscrowError::InvalidStatus)?;
+        let mut m = c
+            .milestones
+            .get(index)
+            .ok_or(EscrowError::MilestoneNotFound)?;
+        if m.released {
+            return Err(EscrowError::MilestoneAlreadyReleased);
+        }
+        let unpaid = m
+            .amount
+            .checked_sub(milestone_paid(&env, id, index))
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        if unpaid != remaining {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let held = c
+            .funded_amount
+            .checked_sub(c.released_amount)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        if held < remaining {
+            return Err(EscrowError::InsufficientFunds);
+        }
+
+        let to_freelancer = mul_bps(remaining, freelancer_bps);
+        let to_client = remaining
+            .checked_sub(to_freelancer)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        pay_out(&env, &c, to_freelancer)?;
+        refund_funders_shrink(&env, &c, to_client)?;
+        m.released = true;
+        c.milestones.set(index, m);
+        c.released_amount = c
+            .released_amount
+            .checked_add(to_freelancer)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        c.refunded_amount = c
+            .refunded_amount
+            .checked_add(to_client)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        c.funded_amount = c
+            .funded_amount
+            .checked_sub(to_client)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        clear_milestone_paid(&env, id, index);
+        clear_submitted(&env, id, index);
+        clear_milestone_dispute(&env, id, index);
+        sub_liability(&env, &c.token, remaining)?;
+
+        // Settle the bond outside the milestone split.
+        let opener_is_freelancer = opener == c.freelancer;
+        let bond_recipient = if bond_to_opener {
+            opener.clone()
+        } else if opener_is_freelancer {
+            c.client.clone()
+        } else {
+            c.freelancer.clone()
+        };
+        transfer_checked(
+            &env,
+            &c.token,
+            &env.current_contract_address(),
+            &bond_recipient,
+            bond,
+        )?;
+        sub_liability(&env, &c.token, bond)?;
+
+        record_dispute_outcomes(&env, &c, freelancer_bps)?;
+
+        // Completion check: the escrow closes only once every milestone is
+        // settled (an open milestone dispute always blocks its own milestone).
+        let mut completed = false;
+        if c.status == ContractStatus::Funded && c.milestones.iter().all(|x| x.released) {
+            transition(&mut c, ContractStatus::Completed)?;
+            record_closed_at(&env, &c);
+            completed = true;
+        }
+        clear_settlement(&env, id);
+        #[cfg(any(test, debug_assertions))]
+        assert_solvent(&env, &c.token);
+        #[cfg(any(test, debug_assertions))]
+        check_invariants(&c);
+        save(&env, &c);
+        events::milestone_resolved(
+            &env,
+            &c,
+            index,
+            freelancer_bps,
+            to_freelancer,
+            to_client,
+            bond,
+            &bond_recipient,
+        );
+        if completed {
+            events::completed(&env, &c);
+        }
+        Ok(())
+    }
+
+    /// Open milestone-scoped dispute record `(opener, remaining, bond)` for a
+    /// milestone, if any.
+    pub fn get_milestone_dispute(env: Env, id: u64, index: u32) -> Option<(Address, i128, i128)> {
+        milestone_dispute(&env, id, index)
     }
 
     /// Admin replaces the arbiter panel. `threshold` members must agree on the
@@ -3684,6 +4019,8 @@ impl Escrow {
         if m.released || is_reclaimed(&env, id, index) {
             return Err(EscrowError::MilestoneAlreadyReleased);
         }
+        // A milestone-scoped dispute locks only this index.
+        require_no_milestone_dispute(&env, id, index)?;
         // Submitted work is committed to the freelancer and cannot be clawed back.
         if submitted_at(&env, id, index).is_some() {
             return Err(EscrowError::InvalidStatus);
@@ -4100,9 +4437,12 @@ impl Escrow {
         }
         // Funds backing submitted milestones stay in escrow for the freelancer.
         let held = c.funded_amount - c.released_amount;
-        let committed = submitted_backing(&env, &c)?.min(held);
+        // Milestones locked by a scoped dispute stay held the same way.
+        let committed = locked_backing(&env, &c)?.min(held);
         let refund = held - committed;
-        refund_funders(&env, &c, refund)?;
+        // Shrinking the funder contributions keeps any later milestone-dispute
+        // refund proportional to what is still held in escrow.
+        refund_funders_shrink(&env, &c, refund)?;
         c.refunded_amount = refund;
         c.funded_amount = c
             .funded_amount
@@ -4428,6 +4768,7 @@ impl Escrow {
                 extend_if_present(&env, &DataKey::Delivery(id, i));
                 extend_if_present(&env, &DataKey::MilestonePaid(id, i));
                 extend_if_present(&env, &DataKey::MilestoneReclaimed(id, i));
+                extend_if_present(&env, &DataKey::MilestoneDispute(id, i));
             }
         }
         bump_instance(&env);
@@ -4899,6 +5240,7 @@ impl Escrow {
             env.storage().persistent().remove(&DataKey::Delivery(id, index));
             env.storage().persistent().remove(&DataKey::MilestonePaid(id, index));
             env.storage().persistent().remove(&DataKey::MilestoneReclaimed(id, index));
+            env.storage().persistent().remove(&DataKey::MilestoneDispute(id, index));
         }
         env.events().publish((symbol_short!("compact"), id), id);
         Ok(())
@@ -5318,6 +5660,52 @@ mod events {
                 status: c.status,
                 bond_recipient,
                 bond,
+            },
+        );
+    }
+
+    /// Emits `(EVENT_SCHEMA_V, "mdisp", id)` with a [`MilestoneDisputeEvent`]
+    /// payload: one milestone was locked by a scoped dispute.
+    pub fn milestone_dispute(
+        env: &Env,
+        c: &EscrowContract,
+        index: u32,
+        opener: &Address,
+        remaining: i128,
+        bond: i128,
+    ) {
+        env.events().publish(
+            escrow_topic(symbol_short!("mdisp"), c.id),
+            MilestoneDisputeEvent {
+                index,
+                opener: opener.clone(),
+                remaining,
+                bond,
+            },
+        );
+    }
+
+    /// Emits `(EVENT_SCHEMA_V, "mres", id)` with a [`MilestoneResolvedEvent`]
+    /// payload: one milestone-scoped dispute was settled.
+    pub fn milestone_resolved(
+        env: &Env,
+        c: &EscrowContract,
+        index: u32,
+        freelancer_bps: u32,
+        to_freelancer: i128,
+        to_client: i128,
+        bond: i128,
+        bond_recipient: &Address,
+    ) {
+        env.events().publish(
+            escrow_topic(symbol_short!("mres"), c.id),
+            MilestoneResolvedEvent {
+                index,
+                freelancer_bps,
+                to_freelancer,
+                to_client,
+                bond,
+                bond_recipient: bond_recipient.clone(),
             },
         );
     }

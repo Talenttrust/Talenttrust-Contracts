@@ -12,6 +12,7 @@ unchanged. Due dates and reclaim flags live in side entries, exactly like
 |---|---|---|
 | `DataKey::MilestoneDue(id)` | `Vec<u64>` | Ledger timestamps, index-aligned with the escrow's milestones |
 | `DataKey::MilestoneReclaimed(id, index)` | `bool` | Set once the client reclaimed that milestone |
+| `DataKey::MilestoneDispute(id, index)` | `(Address, i128, i128)` | Open milestone-scoped dispute `(opener, remaining, bond)`; see `docs/DISPUTE_MILESTONE_SCOPE.md` |
 
 The side entries are created lazily; an escrow without a `MilestoneDue` entry
 has no deadlines and can never have a milestone reclaimed.

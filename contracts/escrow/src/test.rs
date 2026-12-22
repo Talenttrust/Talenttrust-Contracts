@@ -55,6 +55,20 @@ fn open_dispute_bonded(s: &Setup, id: &u64, caller: &Address) {
     s.escrow.open_dispute(id, caller);
 }
 
+/// Mints the milestone-scaled dispute bond to `caller` before locking
+/// `index` with a milestone-scoped dispute, so balance assertions below stay
+/// comparable to the pre-bond flow.
+fn open_milestone_dispute_bonded(s: &Setup, id: &u64, index: &u32, caller: &Address) {
+    let c = s.escrow.get_contract(id);
+    let m = s.escrow.get_milestone(id, index);
+    let paid = s.escrow.get_milestone_paid(id, index);
+    let bond = dispute_bond(m.amount - paid);
+    if bond > 0 {
+        StellarAssetClient::new(&s.env, &c.token).mint(caller, &bond);
+    }
+    s.escrow.open_milestone_dispute(id, index, caller);
+}
+
 /// Resolves as the admin returning the bond to the opener, then burns that
 /// refunded bond so the opener ends where the pre-bond flow left them.
 fn resolve_refunding_bond(s: &Setup, id: &u64, bps: &u32) {
@@ -146,6 +160,330 @@ fn dispute_split_and_cancel() {
         s.escrow.get_contract(&id2).status,
         ContractStatus::Cancelled
     );
+}
+
+/// Held (unreleased) balance of an escrow, mirrored from the contract's own
+/// `funded_amount - released_amount` accounting.
+fn held_of(s: &Setup, id: &u64) -> i128 {
+    let c = s.escrow.get_contract(id);
+    c.funded_amount - c.released_amount
+}
+
+#[test]
+fn milestone_dispute_locks_only_that_milestone() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U, 300 * U],
+    );
+    s.escrow.deposit_funds(&id, &(600 * U));
+    open_milestone_dispute_bonded(&s, &id, &1, &s.client);
+
+    // The escrow itself stays Funded: only milestone 1 is locked.
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Funded);
+    let (opener, remaining, bond) = s.escrow.get_milestone_dispute(&id, &1).unwrap();
+    assert_eq!(opener, s.client);
+    assert_eq!(remaining, 200 * U);
+    assert_eq!(bond, dispute_bond(200 * U));
+
+    // Every mutation path on the disputed index rejects it...
+    assert_eq!(
+        s.escrow.try_release_milestone(&id, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_release_partial(&id, &1, &(50 * U)),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_claim_milestone(&id, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_reclaim_overdue(&id, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    // ...including the batch path (index 2 alone would be fine).
+    let batch_with_locked = vec![&s.env, 1u32, 2u32];
+    assert_eq!(
+        s.escrow.try_release_milestones(&id, &batch_with_locked),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+
+    // Token liability equals held funds plus the posted bond.
+    assert_eq!(
+        s.escrow.get_liability(&s.token.address),
+        held_of(&s, &id) + bond
+    );
+
+    // Undisputed milestones keep working.
+    s.escrow.release_milestone(&id, &0);
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+
+    // Resolution splits only the disputed milestone's remaining amount.
+    s.escrow.resolve_milestone_dispute(&s.admin, &id, &1, &7_500, &false);
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U + 150 * U + bond);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - 600 * U + 50 * U);
+    assert_eq!(s.escrow.get_milestone_dispute(&id, &1), None);
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &1),
+        MilestoneStatus::Released
+    );
+
+    // The bond left the liability ledger with the milestone split.
+    assert_eq!(
+        s.escrow.get_liability(&s.token.address),
+        held_of(&s, &id)
+    );
+
+    // Completing the last undisputed milestone closes the escrow.
+    s.escrow.release_milestone(&id, &2);
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Completed
+    );
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+}
+
+#[test]
+fn milestone_dispute_bond_returned_to_opener() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    s.escrow.release_milestone(&id, &0);
+    open_milestone_dispute_bonded(&s, &id, &1, &s.freelancer);
+    // The opener (freelancer) wins the full milestone plus the bond back.
+    s.escrow.resolve_milestone_dispute(&s.admin, &id, &1, &10_000, &true);
+    assert_eq!(
+        s.token.balance(&s.freelancer),
+        100 * U + 200 * U + dispute_bond(200 * U)
+    );
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - 300 * U);
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Completed
+    );
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+}
+
+#[test]
+fn milestone_dispute_double_open_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    open_milestone_dispute_bonded(&s, &id, &0, &s.client);
+    // The error enum is capped at 50 cases, so the duplicate-entry code is reused.
+    assert_eq!(
+        s.escrow.try_open_milestone_dispute(&id, &0, &s.freelancer),
+        Err(Ok(EscrowError::DuplicateIndex))
+    );
+    // A different milestone can still be disputed independently.
+    open_milestone_dispute_bonded(&s, &id, &1, &s.freelancer);
+    assert!(s.escrow.get_milestone_dispute(&id, &1).is_some());
+}
+
+#[test]
+fn milestone_dispute_requires_a_party() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    let outsider = Address::generate(&s.env);
+    assert_eq!(
+        s.escrow.try_open_milestone_dispute(&id, &0, &outsider),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    // Disputing an already released milestone is rejected (the milestone check
+    // runs while the escrow is still Funded thanks to the second milestone).
+    s.escrow.release_milestone(&id, &0);
+    assert_eq!(
+        s.escrow.try_open_milestone_dispute(&id, &0, &s.client),
+        Err(Ok(EscrowError::MilestoneAlreadyReleased))
+    );
+    // A terminal escrow rejects opening a milestone dispute altogether.
+    let id2 = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id2, &(100 * U));
+    s.escrow.release_milestone(&id2, &0);
+    assert_eq!(
+        s.escrow.try_open_milestone_dispute(&id2, &0, &s.client),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
+fn milestone_dispute_resolver_auth() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    open_milestone_dispute_bonded(&s, &id, &0, &s.client);
+
+    // A party cannot resolve, even when it holds the Resolver role.
+    s.escrow.grant_role(&Role::Resolver, &s.client);
+    assert_eq!(
+        s.escrow
+            .try_resolve_milestone_dispute(&s.client, &id, &0, &5_000, &true),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    // The freelancer (no resolver role) cannot resolve either.
+    assert_eq!(
+        s.escrow
+            .try_resolve_milestone_dispute(&s.freelancer, &id, &0, &5_000, &true),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    // Resolving a milestone without an open dispute fails.
+    assert_eq!(
+        s.escrow
+            .try_resolve_milestone_dispute(&s.admin, &id, &1, &5_000, &true),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    // Invalid splits are rejected like the escrow-wide path.
+    assert_eq!(
+        s.escrow
+            .try_resolve_milestone_dispute(&s.admin, &id, &0, &10_001, &true),
+        Err(Ok(EscrowError::InvalidSplit))
+    );
+    // A delegated resolver (not the admin, not a party) settles it.
+    let resolver = Address::generate(&s.env);
+    s.escrow.grant_role(&Role::Resolver, &resolver);
+    s.escrow.resolve_milestone_dispute(&resolver, &id, &0, &5_000, &true);
+    assert_eq!(s.escrow.get_milestone_dispute(&id, &0), None);
+}
+
+#[test]
+fn milestone_dispute_pause_and_freeze_gates() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+
+    // The dispute pause category blocks opening a milestone dispute.
+    s.escrow.set_pause_flags(&s.admin, &PAUSE_DISPUTE);
+    assert_eq!(
+        s.escrow.try_open_milestone_dispute(&id, &1, &s.client),
+        Err(Ok(EscrowError::Paused))
+    );
+    // The release pause category still gates releases of undisputed
+    // milestones, but not opening a scoped dispute: the lock is independent of
+    // the release path.
+    s.escrow.set_pause_flags(&s.admin, &PAUSE_RELEASE);
+    s.escrow.open_milestone_dispute(&id, &1, &s.client);
+    assert_eq!(
+        s.escrow.try_release_milestone(&id, &0),
+        Err(Ok(EscrowError::Paused))
+    );
+    // Resolution stays available so a pause can never strand the locked funds.
+    s.escrow.set_pause_flags(&s.admin, &0);
+
+    // A frozen escrow rejects opening (and releasing), but resolution is the
+    // guaranteed way out, mirroring `resolve_dispute`.
+    s.escrow.freeze_escrow(&id, &symbol_short!("review"));
+    assert_eq!(
+        s.escrow.try_open_milestone_dispute(&id, &0, &s.client),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+    assert_eq!(
+        s.escrow.try_release_milestone(&id, &0),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+    s.escrow.resolve_milestone_dispute(&s.admin, &id, &1, &5_000, &true);
+    assert_eq!(s.escrow.get_milestone_dispute(&id, &1), None);
+}
+
+#[test]
+fn milestone_dispute_cancel_keeps_locked_amount() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    let bond = dispute_bond(200 * U);
+    open_milestone_dispute_bonded(&s, &id, &1, &s.client);
+
+    // Cancelling refunds only the undisputed milestone: the disputed
+    // milestone's remaining amount (and its bond) stay held in escrow.
+    s.escrow.cancel_contract(&id);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - 300 * U + 100 * U);
+    assert_eq!(
+        s.token.balance(&s.escrow.address),
+        200 * U + bond
+    );
+    assert_eq!(
+        s.escrow.get_liability(&s.token.address),
+        200 * U + bond
+    );
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Cancelled
+    );
+    assert!(s.escrow.get_milestone_dispute(&id, &1).is_some());
+
+    // The kept amount is still settled by the resolver after the cancel.
+    s.escrow.resolve_milestone_dispute(&s.admin, &id, &1, &2_500, &true);
+    assert_eq!(s.token.balance(&s.freelancer), 50 * U);
+    assert_eq!(
+        s.token.balance(&s.client),
+        1_000 * U - 300 * U + 100 * U + 150 * U + bond
+    );
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &1),
+        MilestoneStatus::Released
+    );
+}
+
+#[test]
+fn milestone_dispute_outcomes_recorded() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_milestone_dispute_bonded(&s, &id, &0, &s.freelancer);
+    s.escrow.resolve_milestone_dispute(&s.admin, &id, &0, &5_000, &false);
+    let freelancer_outcomes = s.escrow.get_outcomes(&s.freelancer);
+    assert_eq!(freelancer_outcomes.disputes_opened, 1);
+    assert_eq!(freelancer_outcomes.disputes_won, 1);
+    let client_outcomes = s.escrow.get_outcomes(&s.client);
+    assert_eq!(client_outcomes.disputes_lost, 1);
 }
 
 #[test]
@@ -9480,7 +9818,8 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::AllowlistEnabled
         | DataKey::OpenCount(_)
         | DataKey::MaxOpenEscrows
-        | DataKey::Evidence(_) => {}
+        | DataKey::Evidence(_)
+        | DataKey::MilestoneDispute(_, _) => {}
     }
 }
 
@@ -9547,6 +9886,7 @@ fn golden_datakey_xdr_vectors() {
         ("DataKey::Stream", DataKey::Stream(1), "AAAAEAAAAAEAAAACAAAADwAAAAZTdHJlYW0AAAAAAAUAAAAAAAAAAQ=="),
         ("DataKey::Amendment", DataKey::Amendment(1), "AAAAEAAAAAEAAAACAAAADwAAAAlBbWVuZG1lbnQAAAAAAAAFAAAAAAAAAAE="),
         ("DataKey::AmendNonce", DataKey::AmendNonce(1), "AAAAEAAAAAEAAAACAAAADwAAAApBbWVuZE5vbmNlAAAAAAAFAAAAAAAAAAE="),
+        ("DataKey::MilestoneDispute", DataKey::MilestoneDispute(1, 0), "AAAAEAAAAAEAAAADAAAADwAAABBNaWxlc3RvbmVEaXNwdXRlAAAABQAAAAAAAAABAAAAAwAAAAA="),
     ];
 
     for (name, key, expected) in vectors {
@@ -11356,3 +11696,4 @@ fn stream_withdraw_and_stop_rejected_while_disputed() {
         amount + dispute_bond(amount)
     );
 }
+
