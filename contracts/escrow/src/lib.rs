@@ -261,8 +261,11 @@ pub struct EscrowSummary {
     pub remaining_to_fund: i128,
     pub milestones_total: u32,
     pub milestones_released: u32,
+    pub milestones_reclaimed: u32,
+    pub milestones_submitted: u32,
     pub next_unreleased: Option<u32>,
     pub next_release_affordable: bool,
+    pub committed: i128,
 }
 
 /// Compact record kept for a terminal escrow after `compact_escrow`.
@@ -787,14 +790,25 @@ fn escrow_exists(env: &Env, id: u64) -> bool {
         || env.storage().persistent().has(&DataKey::Contract(id))
 }
 
-fn summarize(c: &EscrowContract) -> Result<EscrowSummary, EscrowError> {
+fn summarize(env: &Env, c: &EscrowContract) -> Result<EscrowSummary, EscrowError> {
     let mut milestones_released = 0u32;
+    let mut milestones_reclaimed = 0u32;
+    let mut milestones_submitted = 0u32;
     let mut next_unreleased: Option<u32> = None;
     for (i, m) in c.milestones.iter().enumerate() {
         if m.released {
             milestones_released += 1;
-        } else if next_unreleased.is_none() {
-            next_unreleased = Some(i as u32);
+        } else {
+            let index = i as u32;
+            if is_reclaimed(env, c.id, index) {
+                milestones_reclaimed += 1;
+            }
+            if submitted_at(env, c.id, index).is_some() {
+                milestones_submitted += 1;
+            }
+            if next_unreleased.is_none() {
+                next_unreleased = Some(index);
+            }
         }
     }
     // Checked subtraction: a corrupt legacy record yields `ArithmeticOverflow`
@@ -812,6 +826,7 @@ fn summarize(c: &EscrowContract) -> Result<EscrowSummary, EscrowError> {
         Some(index) => c.milestones.get(index).map(|m| held >= m.amount).unwrap_or(false),
         None => false,
     };
+    let committed = submitted_backing(env, c)?.min(held);
     Ok(EscrowSummary {
         id: c.id,
         status: c.status,
@@ -822,8 +837,11 @@ fn summarize(c: &EscrowContract) -> Result<EscrowSummary, EscrowError> {
         remaining_to_fund,
         milestones_total: c.milestones.len(),
         milestones_released,
+        milestones_reclaimed,
+        milestones_submitted,
         next_unreleased,
         next_release_affordable,
+        committed,
     })
 }
 
@@ -4784,7 +4802,7 @@ impl Escrow {
 
     /// Returns the status and derived balances of one escrow. Read-only.
     pub fn get_escrow_summary(env: Env, id: u64) -> Result<EscrowSummary, EscrowError> {
-        summarize(&load(&env, id)?)
+        summarize(&env, &load(&env, id)?)
     }
 
     /// Returns up to `MAX_SUMMARY_BATCH` summaries; unknown and compacted ids
@@ -4799,7 +4817,7 @@ impl Escrow {
         let mut result = Vec::new(&env);
         for id in ids.iter() {
             if let Ok(c) = load(&env, id) {
-                if let Ok(summary) = summarize(&c) {
+                if let Ok(summary) = summarize(&env, &c) {
                     result.push_back(summary);
                 }
             }
