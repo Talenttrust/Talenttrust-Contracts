@@ -12976,6 +12976,86 @@ fn dispute_evidence_is_party_only_and_emits_event() {
     );
 }
 
+/// Keeps `docs/escrow/contract.md` in sync with `lib.rs`: every entrypoint and
+/// event emitter declared in the source must be documented, legacy names that
+/// no longer exist must stay out, and the lifecycle statuses plus the
+/// versioned event topics must be covered.
+#[test]
+fn contract_doc_matches_source_entrypoints() {
+    const DOC: &str = include_str!("../../../docs/escrow/contract.md");
+    const SRC: &str = include_str!("lib.rs");
+
+    assert!(DOC.lines().count() <= 450);
+
+    for stale in [
+        "finalize_contract",
+        "propose_client_migration",
+        "accept_client_migration",
+        "cancel_client_migration",
+        "simulate_dispute_resolution",
+        "activate_emergency_pause",
+        "deposit_mode",
+        "get_finalization_record",
+        "get_mainnet_readiness_info",
+        "get_pending_reputation_credits",
+        "PartiallyFunded",
+        "Planned Features",
+        "EscrowContractData",
+        "FinalizationRecord",
+        "SimulateDisputeOutcome",
+        "MainnetReadinessInfo",
+        "ReputationRecord",
+    ] {
+        assert!(!DOC.contains(stale), "stale reference: {stale}");
+    }
+
+    for status in [
+        "Created",
+        "Funded",
+        "Completed",
+        "Disputed",
+        "Resolved",
+        "Cancelled",
+    ] {
+        assert!(DOC.contains(status), "undocumented status: {status}");
+    }
+
+    for topic in [
+        "mdisp",
+        "mres",
+        "rel_part",
+        "rel_batch",
+        "evidence",
+        "resolved",
+        "transition",
+    ] {
+        assert!(DOC.contains(topic), "undocumented topic: {topic}");
+    }
+
+    for type_name in [
+        "StoredEscrow",
+        "EscrowReceipt",
+        "MilestoneStatus",
+        "RatingRecord",
+    ] {
+        assert!(DOC.contains(type_name), "undocumented type: {type_name}");
+    }
+
+    // Every entrypoint and event emitter declared in lib.rs is documented.
+    for line in SRC.lines() {
+        let Some(rest) = line.strip_prefix("    pub fn ") else {
+            continue;
+        };
+        let Some((name, _)) = rest.split_once('(') else {
+            continue;
+        };
+        assert!(
+            DOC.contains(name),
+            "docs/escrow/contract.md is missing entrypoint/event: {name}"
+        );
+    }
+}
+
 #[test]
 fn dispute_evidence_ttl_extends_and_settlement_clears_it() {
     let s = setup();
