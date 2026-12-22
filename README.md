@@ -35,6 +35,10 @@ Machine-readable details are in [deployments/testnet.json](deployments/testnet.j
 | `create_stream_with_cliff(client, freelancer, token, amount, start, cliff, end) -> u64` | client | Stream with no vesting before `cliff` (`start <= cliff < end`); from the cliff onward, vesting follows the linear `start..end` schedule. The usual minimum stream duration applies; invalid schedules return `InvalidSchedule` (`50`) |
 | `withdraw_vested(id) -> i128` | freelancer | Withdraw vested-but-unwithdrawn pay from a `Funded` stream; completes the escrow when fully vested. Emits `("stream_wd", id) -> amount` |
 | `stop_stream(id)` | client | Stop the stream: vested-but-unwithdrawn to the freelancer, unvested remainder refunded, escrow `Cancelled`. Emits `("stream_st", id) -> (to_freelancer, to_client)` |
+| `vested(id)`, `get_stream(id)` | - | Vested amount and the `Stream { start, end, withdrawn, stopped_at }` schedule. Vesting is linear in 256-bit arithmetic; after a stream extension it uses the pinned `StreamBaseline { vested_at_accept, accepted_at }` side entry so already-vested value stays vested and the remaining value vests linearly from `accepted_at` to `Stream.end` |
+| `propose_stream_extension(id, proposer, new_amount, new_end)` | client or freelancer | Propose extending a `Funded`, non-stopped, non-frozen stream (`PAUSE_CREATE` gate, `InvalidStatus` otherwise); requires `new_amount >= amount`, `new_end > max(end, now)` and a new vesting window of >= 1 hour (`InvalidSchedule`), `new_amount <= MAX_ESCROW_TOTAL` (`InvalidAmount`). Replaces any pending proposal. Emits `("strm_extp", id) -> (proposer, new_amount, new_end)` |
+| `accept_stream_extension(id, acceptor)` | the other party | Apply the pending `StreamExtension` (`Unauthorized` on self-acceptance, `SettlementMismatch` if none pending), re-validating the schedule against the current time. Pins the vested-at-accept baseline in a side entry (the `Stream` layout is unchanged apart from `end`); a larger amount grows `total_amount` and `milestones[0].amount` and returns the escrow to `Created` until topped up with `deposit_funds` (fresh funding window, liability unchanged until deposit). Emits `("strm_ext", id) -> (old_amount, new_amount, new_end, vested_at_accept)` |
+| `get_stream_extension(id)` | - | Pending `StreamExtension { proposer, new_amount, new_end }`, if any |
 | `vested(id)`, `get_stream(id)` | - | Vested amount (`amount * (min(now, stop_or_end) - start) / (end - start)`, overflow-safe; zero before an optional cliff) and the `Stream { start, end, withdrawn, stopped_at }` schedule |
 | `deposit_funds(id, amount)` | client | Transfer tokens into escrow after freelancer acceptance (status must be `Created`, cannot exceed total) |
 | `deposit_from(id, funder, amount)` | funder | Any address funds an accepted escrow (same checks as `deposit_funds`); contributions are tracked per funder (max 10, else `TooManyFunders` (`34`)) and refunds from `cancel_contract` / the client share of a dispute are split pro-rata among funders, rounding remainder to the largest funder. `deposit` event payload is `(funder, amount)` |
@@ -279,6 +283,13 @@ Implemented behaviour (covered by the stream dispute tests):
 - Stream escrows reject change orders: `propose_change_order` and
   `accept_change_order` both return `InvalidStatus`, leaving milestones, totals,
   status, funded/released balances and the stream schedule untouched.
+- A running stream can be extended by mutual consent without cancelling it
+  (preserving reputation history and party indexes): `propose_stream_extension`
+  and `accept_stream_extension` pin a `StreamBaseline` side entry so vested
+  value at acceptance is never reduced while the remaining value vests linearly
+  from acceptance to `new_end`. A larger amount reopens the escrow as `Created`
+  until topped up; both side keys are refreshed by `extend_escrow_ttl` and
+  reclaimed by `compact_escrow`.
 
 ### Per-client open-escrow cap
 
@@ -425,8 +436,9 @@ none was submitted or the evidence was cleared on settlement.
 | 45 | `InvalidAdmin` | `propose_admin` with the current admin |
 | 46 | `NoPendingAdmin` | `accept_admin` / `cancel_admin_proposal` without a nomination |
 | 47 | `EmergencyExitNotAvailable` | `emergency_withdraw` while unpaused or before the pause delay elapsed |
-| 48 | `SettlementMismatch` | `accept_settlement` self-accept, without a proposal, with a different amount, or after `SETTLEMENT_VALID_SECS`; `accept_amendment` without a pending amendment or with a stale nonce |
+| 48 | `SettlementMismatch` | `accept_settlement` self-accept, without a proposal, with a different amount, or after `SETTLEMENT_VALID_SECS`; `accept_amendment` without a pending amendment or with a stale nonce; `accept_stream_extension` without a pending proposal |
 | 49 | `FeeTooHigh` | `set_fee` above `MAX_FEE_BPS` |
+| 50 | `InvalidSchedule` | `create_stream` with `start >= end` or a duration under 1 hour; `propose_stream_extension` / `accept_stream_extension` when `new_end <= max(end, now)` or `new_end - now < 1 hour` |
 | 50 | `InvalidSchedule` | `create_stream` with `start >= end` or a duration under 1 hour; `create_stream_with_cliff` also requires `start <= cliff < end` |
 
 Constants: `MIN_MILESTONE_AMOUNT = 1_000_000` (0.1 token at 7 decimals), `MIN_REPUTATION_VALUE = 10_000_000` (1 token at 7 decimals; ratings are weighted by the released amount and dust jobs cannot be rated — sybil resistance comes from this value threshold, not counterparty graph analysis, so clients who are also freelancers of the same counterparty are not blocked), `MAX_ESCROW_TOTAL = 10^18` stroops, `MAX_MILESTONES = 20`, `DISPUTE_TIMEOUT_SECS = 2_592_000` (30 days before anyone may settle a stalled dispute 50/50 through `resolve_expired_dispute`).

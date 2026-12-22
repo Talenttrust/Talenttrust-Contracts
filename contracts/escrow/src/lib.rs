@@ -912,6 +912,27 @@ pub struct Amendment {
     pub nonce: u32,
 }
 
+/// A pending two-party mutual extension of a stream escrow's amount and end.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamExtension {
+    pub proposer: Address,
+    pub new_amount: i128,
+    pub new_end: u64,
+}
+
+/// Vesting baseline pinned when a stream extension is accepted. `Stream` keeps
+/// its original layout: the new end is stored in `Stream.end`, while
+/// `vested_at_accept` and `accepted_at` live in this side entry so the already
+/// vested value is never reduced and the remaining value vests linearly from
+/// `accepted_at` to `Stream.end`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamBaseline {
+    pub vested_at_accept: i128,
+    pub accepted_at: u64,
+}
+
 //  Minimum stream duration: 1 hour.
 pub const MIN_STREAM_SECS: u64 = 3_600;
 
@@ -1089,6 +1110,10 @@ enum DataKey {
     /// Approvers who have signed off on `(escrow id, milestone index)`.
     Approvals(u64, u32),
     PartyChange(u64),
+    /// Pending mutual stream extension proposal.
+    StreamExtension(u64),
+    /// Vesting baseline pinned at stream-extension acceptance.
+    StreamBaseline(u64),
 }
 
 #[contract]
@@ -2378,6 +2403,43 @@ fn save_stream(env: &Env, id: u64, stream: &Stream) {
     put(&env, &key, stream);
 }
 
+fn load_stream_baseline(env: &Env, id: u64) -> Option<StreamBaseline> {
+    env.storage().persistent().get(&DataKey::StreamBaseline(id))
+}
+
+fn save_stream_baseline(env: &Env, id: u64, baseline: &StreamBaseline) {
+    let key = DataKey::StreamBaseline(id);
+    env.storage().persistent().set(&key, baseline);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+}
+
+/// Validates a stream extension against the current amount, schedule and time:
+/// `new_amount >= amount`, `new_end > max(end, now)` and a new vesting window
+/// of at least `MIN_STREAM_SECS` from `now` (same duration rule as
+/// `create_stream`, reported as `InvalidSchedule`).
+fn check_stream_extension(
+    c: &EscrowContract,
+    stream: &Stream,
+    new_amount: i128,
+    new_end: u64,
+    now: u64,
+) -> Result<(), EscrowError> {
+    if new_amount < c.total_amount || new_amount > MAX_ESCROW_TOTAL {
+        return Err(EscrowError::InvalidAmount);
+    }
+    if new_end <= core::cmp::max(stream.end, now)
+        || new_end
+            .checked_sub(now)
+            .ok_or(EscrowError::InvalidSchedule)?
+            < MIN_STREAM_SECS
+    {
+        return Err(EscrowError::InvalidSchedule);
+    }
+    Ok(())
+}
+
 //  Linearly vested part of `amount` at time `at` for a `start..end` schedule:
 //  `amount * (clamp(at, start, end) - start) / (end - start)`, rounded down and
 //  computed in 256-bit arithmetic so it never overflows.
@@ -2407,6 +2469,19 @@ fn stream_vested(env: &Env, c: &EscrowContract, stream: &Stream) -> i128 {
         .unwrap_or(stream.start);
     if at < cliff {
         return 0;
+    }
+    if let Some(baseline) = load_stream_baseline(env, c.id) {
+        // Value already vested at acceptance stays vested; only the new
+        // remainder (`total_amount - vested_at_accept`) vests linearly from
+        // `accepted_at` to `stream.end`.
+        let remaining = c
+            .total_amount
+            .checked_sub(baseline.vested_at_accept)
+            .unwrap_or(0);
+        return baseline
+            .vested_at_accept
+            .checked_add(vested_at(env, remaining, baseline.accepted_at, stream.end, at))
+            .unwrap_or(c.total_amount);
     }
     vested_at(env, c.total_amount, stream.start, stream.end, at)
 }
@@ -6608,6 +6683,8 @@ Ok(())
             Err(EscrowError::ContractNotFound)
         if !extend_one_escrow_ttl(&env, id) {
         }
+            DataKey::StreamExtension(id),
+            DataKey::StreamBaseline(id),
             DataKey::PartyChange(id),
             DataKey::CancelRequestedAt(id),
     }
@@ -6796,6 +6873,137 @@ Ok(())
     //  Stream schedule of a stream escrow.
     pub fn get_stream(env: Env, id: u64) -> Result<Stream, EscrowError> {
         load_stream(&env, id).ok_or(EscrowError::ContractNotFound)
+    }
+
+    /// Either party proposes extending a running stream's amount and end.
+    /// Requires `new_amount >= amount`, `new_end > max(end, now)` and a new
+    /// vesting window of at least `MIN_STREAM_SECS` (`InvalidSchedule`);
+    /// only `Funded`, non-stopped, non-frozen streams are eligible
+    /// (`InvalidStatus`), gated by `PAUSE_CREATE`. Replaces any pending
+    /// proposal. Emits `("strm_extp", id) -> (proposer, new_amount, new_end)`.
+    pub fn propose_stream_extension(
+        env: Env,
+        id: u64,
+        proposer: Address,
+        new_amount: i128,
+        new_end: u64,
+    ) -> Result<(), EscrowError> {
+        require_not_paused(&env, PAUSE_CREATE)?;
+        let c = load(&env, id)?;
+        require_not_frozen(&env, id)?;
+        proposer.require_auth();
+        if proposer != c.client && proposer != c.freelancer {
+            return Err(EscrowError::Unauthorized);
+        }
+        let stream = load_stream(&env, id).ok_or(EscrowError::ContractNotFound)?;
+        if c.status != ContractStatus::Funded || stream.stopped_at.is_some() {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let now = env.ledger().timestamp();
+        check_stream_extension(&c, &stream, new_amount, new_end, now)?;
+        let key = DataKey::StreamExtension(id);
+        env.storage().persistent().set(
+            &key,
+            &StreamExtension {
+                proposer: proposer.clone(),
+                new_amount,
+                new_end,
+            },
+        );
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        env.events()
+            .publish((symbol_short!("strm_extp"), id), (proposer, new_amount, new_end));
+        Ok(())
+    }
+
+    /// The other party accepts the pending stream extension (`Unauthorized` on
+    /// self-acceptance, `SettlementMismatch` if none is pending). Re-baselines
+    /// vesting so value vested at acceptance stays vested and the remaining
+    /// value vests linearly from now to `new_end`, stored in a side entry
+    /// without changing the `Stream` layout. A larger amount grows
+    /// `total_amount` and `milestones[0].amount` and reopens the escrow as
+    /// `Created` until topped up with `deposit_funds`. Emits
+    /// `("strm_ext", id) -> (old_amount, new_amount, new_end, vested_at_accept)`.
+    pub fn accept_stream_extension(
+        env: Env,
+        id: u64,
+        acceptor: Address,
+    ) -> Result<(), EscrowError> {
+        require_not_paused(&env, PAUSE_CREATE)?;
+        let mut c = load(&env, id)?;
+        require_not_frozen(&env, id)?;
+        acceptor.require_auth();
+        if acceptor != c.client && acceptor != c.freelancer {
+            return Err(EscrowError::Unauthorized);
+        }
+        let key = DataKey::StreamExtension(id);
+        let extension: StreamExtension = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::SettlementMismatch)?;
+        if acceptor == extension.proposer {
+            return Err(EscrowError::Unauthorized);
+        }
+        let mut stream = load_stream(&env, id).ok_or(EscrowError::ContractNotFound)?;
+        if c.status != ContractStatus::Funded || stream.stopped_at.is_some() {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let now = env.ledger().timestamp();
+        // Re-validate against current state: time may have moved on since the
+        // proposal was made.
+        check_stream_extension(&c, &stream, extension.new_amount, extension.new_end, now)?;
+        let vested_at_accept = stream_vested(&env, &c, &stream);
+        let old_amount = c.total_amount;
+
+        env.storage().persistent().remove(&key);
+        save_stream_baseline(
+            &env,
+            id,
+            &StreamBaseline {
+                vested_at_accept,
+                accepted_at: now,
+            },
+        );
+        stream.end = extension.new_end;
+        save_stream(&env, id, &stream);
+        c.total_amount = extension.new_amount;
+        let mut m = c.milestones.get(0).unwrap();
+        m.amount = extension.new_amount;
+        c.milestones.set(0, m);
+
+        if c.funded_amount < c.total_amount {
+            // Reopen Funded -> Created until the top-up arrives, like
+            // accept_amendment; liability tracks actual deposits only.
+            c.status = ContractStatus::Created;
+            let fund_by = now
+                .checked_add(FUNDING_WINDOW_SECS)
+                .ok_or(EscrowError::ArithmeticOverflow)?;
+            let fund_key = DataKey::FundBy(id);
+            env.storage().persistent().set(&fund_key, &fund_by);
+            env.storage()
+                .persistent()
+                .extend_ttl(&fund_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        }
+        clear_settlement(&env, id);
+        #[cfg(any(test, debug_assertions))]
+        {
+            check_invariants(&c);
+            assert_solvent(&env, &c.token);
+        }
+        save(&env, &c);
+        env.events().publish(
+            (symbol_short!("strm_ext"), id),
+            (old_amount, extension.new_amount, extension.new_end, vested_at_accept),
+        );
+        Ok(())
+    }
+
+    /// Pending stream extension proposal, if any.
+    pub fn get_stream_extension(env: Env, id: u64) -> Option<StreamExtension> {
+        env.storage().persistent().get(&DataKey::StreamExtension(id))
     }
 
     //  Freelancer withdraws everything vested but not yet withdrawn from a
@@ -7087,6 +7295,8 @@ Ok(())
         };
         let receipt_key = DataKey::Receipt(id);
         env.storage().persistent().set(&receipt_key, &receipt);
+            DataKey::StreamExtension(id),
+            DataKey::StreamBaseline(id),
             DataKey::PartyChange(id),
             DataKey::CancelRequestedAt(id),
             DataKey::Approvers(id),
