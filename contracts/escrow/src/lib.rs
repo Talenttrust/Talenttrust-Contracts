@@ -947,6 +947,8 @@ enum DataKey {
     /// Number of escrows the freelancer resigned from. Kept in its own key (not
     /// in `Outcomes`) so existing `Outcomes` entries keep decoding.
     Resignations(Address),
+    /// Whether the freelancer acknowledged the escrow's current due dates.
+    MilestoneDueAck(u64),
 }
 
 #[contract]
@@ -1730,6 +1732,14 @@ fn milestone_due(env: &Env, id: u64, index: u32) -> Option<u64> {
         .persistent()
         .get::<_, Vec<u64>>(&DataKey::MilestoneDue(id))?
         .get(index)
+}
+
+/// Whether the freelancer acknowledged the escrow's current due dates.
+fn milestone_due_acked(env: &Env, id: u64) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::MilestoneDueAck(id))
+        .unwrap_or(false)
 }
 
 /// Whether the client already reclaimed this milestone after its due date.
@@ -4351,9 +4361,10 @@ impl Escrow {
 
     /// Client commits optional per-milestone due dates (ledger timestamps).
     /// `dates` is either empty (clears any deadlines) or exactly one strictly
-    /// increasing date per milestone, else `InvalidMetadata`. Only while
-    /// `Created` with nothing deposited; frozen afterwards (`InvalidStatus`).
-    /// Emits `("m_due", id) -> dates`.
+    /// increasing date per milestone, all strictly in the future, else
+    /// `InvalidMetadata`. Only while `Created` with nothing deposited; frozen
+    /// afterwards (`InvalidStatus`). Changing the schedule clears any prior
+    /// freelancer acknowledgement. Emits `("m_due", id) -> dates`.
     pub fn set_milestone_due(env: Env, id: u64, dates: Vec<u64>) -> Result<(), EscrowError> {
         require_not_paused(&env, PAUSE_CREATE)?;
         let c = load(&env, id)?;
@@ -4366,8 +4377,12 @@ impl Escrow {
         if n != 0 && n != c.milestones.len() {
             return Err(EscrowError::InvalidMetadata);
         }
+        let now = env.ledger().timestamp();
         let mut previous: Option<u64> = None;
         for due in dates.iter() {
+            if due <= now {
+                return Err(EscrowError::InvalidMetadata);
+            }
             if let Some(prev) = previous {
                 if due <= prev {
                     return Err(EscrowError::InvalidMetadata);
@@ -4380,13 +4395,47 @@ impl Escrow {
         env.storage()
             .persistent()
             .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::MilestoneDueAck(id));
         events::milestone_due(&env, id, dates);
+        Ok(())
+    }
+
+    /// Freelancer acknowledges the escrow's current per-milestone due dates,
+    /// making them enforceable via `reclaim_overdue`. Requires configured
+    /// dates; gated by `PAUSE_CREATE` and freezes. Changing the dates clears
+    /// the acknowledgement. Emits `("m_ack", id) -> ()`.
+    pub fn accept_milestone_due(env: Env, id: u64) -> Result<(), EscrowError> {
+        require_not_paused(&env, PAUSE_CREATE)?;
+        let c = load(&env, id)?;
+        require_not_frozen(&env, id)?;
+        c.freelancer.require_auth();
+        let dates: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get::<_, Vec<u64>>(&DataKey::MilestoneDue(id))
+            .ok_or(EscrowError::InvalidMetadata)?;
+        if dates.len() == 0 {
+            return Err(EscrowError::InvalidMetadata);
+        }
+        let key = DataKey::MilestoneDueAck(id);
+        env.storage().persistent().set(&key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        env.events().publish((symbol_short!("m_ack"), id), ());
         Ok(())
     }
 
     /// Due date (ledger timestamp) agreed for a milestone, if any.
     pub fn get_milestone_due(env: Env, id: u64, index: u32) -> Option<u64> {
         milestone_due(&env, id, index)
+    }
+
+    /// Whether the freelancer acknowledged the escrow's current due dates.
+    pub fn is_milestone_due_acked(env: Env, id: u64) -> bool {
+        milestone_due_acked(&env, id)
     }
 
     /// Client reclaims a milestone whose agreed due date has passed and that
@@ -4420,6 +4469,9 @@ impl Escrow {
             return Err(EscrowError::InvalidStatus);
         }
         let due = milestone_due(&env, id, index).ok_or(EscrowError::InvalidMetadata)?;
+        if !milestone_due_acked(&env, id) {
+            return Err(EscrowError::InvalidStatus);
+        }
         if env.ledger().timestamp() <= due {
             return Err(EscrowError::NotExpired);
         }
@@ -5205,6 +5257,7 @@ impl Escrow {
             DataKey::Settlement(id),
             DataKey::DisputeOpenedAt(id),
             DataKey::MilestoneDue(id),
+            DataKey::MilestoneDueAck(id),
             DataKey::Evidence(id),
             DataKey::ReviewWindow(id),
             DataKey::EscrowFee(id),
@@ -5772,6 +5825,7 @@ impl Escrow {
             DataKey::AcceptanceRequired(id),
             DataKey::Accepted(id),
             DataKey::MilestoneDue(id),
+            DataKey::MilestoneDueAck(id),
             DataKey::DisputeOpenedAt(id),
             DataKey::Evidence(id),
         ];
