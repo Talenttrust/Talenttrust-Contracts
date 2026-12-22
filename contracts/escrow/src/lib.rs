@@ -42,7 +42,7 @@ pub const BPS_DENOMINATOR: i128 = 10_000;
 /// 48-hour time-lock delay before a scheduled WASM upgrade can be executed.
 pub const UPGRADE_DELAY_SECS: u64 = 172_800;
 /// 48-hour time-lock delay before a scheduled governance parameter change
-/// (e.g. protocol fee increase) can be executed.
+/// (e.g. protocol fee increase or arbiter panel replacement) can be executed.
 pub const PARAM_DELAY_SECS: u64 = 172_800;
 /// Pause categories (bitmask) for `set_pause_flags`.
 pub const PAUSE_CREATE: u32 = 1;
@@ -338,6 +338,16 @@ pub struct PendingFeeChange {
     pub eta: u64,
 }
 
+/// An in-flight arbiter panel change scheduled by the admin.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingPanelChange {
+    pub members: Vec<Address>,
+    pub threshold: u32,
+    /// The earliest ledger timestamp at which `execute_panel_change` may succeed.
+    pub eta: u64,
+}
+
 /// Schema version carried as the first topic of every structured event.
 pub const EVENT_SCHEMA_V: u32 = 1;
 
@@ -626,6 +636,10 @@ enum DataKey {
     Stream(u64),
     Amendment(u64),
     AmendNonce(u64),
+    /// Marks escrows created by this version as requiring freelancer acceptance.
+    AcceptanceRequired(u64),
+    /// Whether the freelancer accepted the escrow terms.
+    Accepted(u64),
     PendingFeeChange,
     /// Ledger timestamp at which the current dispute was opened.
     DisputeOpenedAt(u64),
@@ -644,6 +658,7 @@ enum DataKey {
     MaxOpenEscrows,
     /// Dispute evidence `(submitter, hash, submitted_at)` in submission order.
     Evidence(u64),
+    PendingPanel,
 }
 
 #[contract]
@@ -662,6 +677,20 @@ fn require_admin(env: &Env) -> Result<Address, EscrowError> {
     // Every admin entry point keeps the instance (Admin, NextId, flags) alive.
     bump_instance(env);
     Ok(a)
+}
+
+fn validate_panel(members: &Vec<Address>, threshold: u32) -> Result<(), EscrowError> {
+    let len = members.len();
+    if threshold == 0 || threshold > len || len > PANEL_MAX_MEMBERS {
+        return Err(EscrowError::InvalidPanel);
+    }
+    for i in 0..len {
+        let member = members.get(i).unwrap();
+        if members.slice(i + 1..).iter().any(|other| other == member) {
+            return Err(EscrowError::InvalidPanel);
+        }
+    }
+    Ok(())
 }
 
 fn holds_role(env: &Env, role: Role, account: &Address) -> bool {
@@ -1131,9 +1160,9 @@ fn escrow_fee(env: &Env, id: u64) -> u32 {
         .unwrap_or(0)
 }
 
-/// Shared builder for `create_contract`, `create_contract_sequential` and
-/// `create_and_fund`. With `fund_now` the full total is transferred from the
-/// client and the escrow is written once, already `Funded`.
+/// Shared builder for escrow creation paths. All new escrows require freelancer
+/// acceptance before deposits; with `fund_now`, both parties authorize and the
+/// escrow is written once, already `Funded` and accepted.
 fn build_escrow(
     env: Env,
     client: Address,
@@ -1210,6 +1239,25 @@ fn build_escrow(
     env.storage()
         .persistent()
         .extend_ttl(&fund_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+    let acceptance_required_key = DataKey::AcceptanceRequired(id);
+    env.storage()
+        .persistent()
+        .set(&acceptance_required_key, &true);
+    env.storage().persistent().extend_ttl(
+        &acceptance_required_key,
+        PERSISTENT_TTL_THRESHOLD,
+        PERSISTENT_TTL_EXTEND,
+    );
+    if fund_now {
+        freelancer.require_auth();
+        let accepted_key = DataKey::Accepted(id);
+        env.storage().persistent().set(&accepted_key, &true);
+        env.storage().persistent().extend_ttl(
+            &accepted_key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND,
+        );
+    }
     // Snapshot the protocol fee so later fee changes never apply to this escrow.
     let fee_bps: u32 = env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0);
     if fee_bps > 0 {
@@ -1264,6 +1312,7 @@ fn build_escrow(
     append_party_index(&env, &c.freelancer, id, false)?;
     events::created(&env, &c);
     if fund_now {
+        events::accepted(&env, id);
         events::deposit(&env, &c, &client, total);
     }
     Ok(id)
@@ -1518,8 +1567,10 @@ fn stream_vested(env: &Env, c: &EscrowContract, stream: &Stream) -> i128 {
 }
 
 /// Validates amended milestone amounts against the escrow: same count,
-/// released milestones unchanged, unreleased ones >= `MIN_MILESTONE_AMOUNT`
-/// and >= what was already paid on them. Returns the new total.
+/// released and reclaimed milestones unchanged, unreleased ones >=
+/// `MIN_MILESTONE_AMOUNT` and >= what was already paid on them. Reclaimed
+/// milestones contribute only their paid amount because reclaim_overdue has
+/// already removed their unpaid portion from `total_amount`.
 fn check_amendment(env: &Env, c: &EscrowContract, new_amounts: &Vec<i128>) -> Result<i128, EscrowError> {
     if new_amounts.len() != c.milestones.len() {
         return Err(EscrowError::InvalidMilestones);
@@ -1528,10 +1579,19 @@ fn check_amendment(env: &Env, c: &EscrowContract, new_amounts: &Vec<i128>) -> Re
     for (i, m) in c.milestones.iter().enumerate() {
         let index = i as u32;
         let amount = new_amounts.get(index).unwrap();
-        if m.released {
+        if m.released || is_reclaimed(env, c.id, index) {
             if amount != m.amount {
                 return Err(EscrowError::MilestoneAlreadyReleased);
             }
+            let counted_amount = if is_reclaimed(env, c.id, index) {
+                milestone_paid(env, c.id, index)
+            } else {
+                amount
+            };
+            total = total
+                .checked_add(counted_amount)
+                .ok_or(EscrowError::ArithmeticOverflow)?;
+            continue;
         } else {
             if amount <= 0 {
                 return Err(EscrowError::InvalidAmount);
@@ -1767,6 +1827,19 @@ fn apply_deposit(
 ) -> Result<(), EscrowError> {
     funder.require_auth();
     if c.status != ContractStatus::Created {
+        return Err(EscrowError::InvalidStatus);
+    }
+    if env
+        .storage()
+        .persistent()
+        .get::<_, bool>(&DataKey::AcceptanceRequired(c.id))
+        .unwrap_or(false)
+        && !env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::Accepted(c.id))
+            .unwrap_or(false)
+    {
         return Err(EscrowError::InvalidStatus);
     }
     // Escrows created before funding deadlines existed have no `FundBy` entry.
@@ -2032,12 +2105,13 @@ impl Escrow {
     /// Current admin nominates `new_admin` as successor. Does not move control:
     /// the nominee must call `accept_admin` to complete the rotation.
     ///
-    /// Rejects nominating the current admin and overwrites any previous pending
+    /// Rejects nominating the current admin or the contract itself (which
+    /// could never call `accept_admin`) and overwrites any previous pending
     /// nomination. Intentionally callable while paused (key rotation is a
     /// recovery action).
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), EscrowError> {
         let current = require_admin(&env)?;
-        if new_admin == current {
+        if new_admin == current || new_admin == env.current_contract_address() {
             return Err(EscrowError::InvalidAdmin);
         }
         env.storage()
@@ -2376,8 +2450,11 @@ impl Escrow {
     /// Admin-only: sweeps untracked token surplus above aggregate liabilities.
     pub fn sweep_surplus(env: Env, token: Address, to: Address) -> Result<i128, EscrowError> {
         require_admin(&env)?;
-        let token_client = token::Client::new(&env, &token);
         let this = env.current_contract_address();
+        if to == this {
+            return Err(EscrowError::InvalidParties);
+        }
+        let token_client = token::Client::new(&env, &token);
         let balance = token_client.balance(&this);
         let liability = liability_of(&env, &token);
         let surplus = balance.checked_sub(liability).unwrap_or(0);
@@ -2577,9 +2654,9 @@ impl Escrow {
         )
     }
 
-    /// Validates, creates and fully funds an escrow in one call (one client
-    /// signature, one escrow write). Same validation as `create_contract`;
-    /// emits `created` then `deposit` with the same payloads as the two-step flow.
+    /// Validates, creates and fully funds an escrow in one call (client and
+    /// freelancer signatures, one escrow write). Same validation as
+    /// `create_contract`; emits `created`, `accepted`, then `deposit`.
     pub fn create_and_fund(
         env: Env,
         client: Address,
@@ -2588,6 +2665,42 @@ impl Escrow {
         milestone_amounts: Vec<i128>,
     ) -> Result<u64, EscrowError> {
         build_escrow(env, client, freelancer, token, milestone_amounts, true, DEFAULT_REVIEW_WINDOW_SECS)
+    }
+
+    /// Freelancer accepts an escrow while it is still `Created`.
+    /// Repeated acceptance is an idempotent no-op. Emits `(1, "accepted", id)`
+    /// only when acceptance is first recorded.
+    pub fn accept_escrow(env: Env, id: u64) -> Result<(), EscrowError> {
+        let c = load(&env, id)?;
+        c.freelancer.require_auth();
+        if c.status != ContractStatus::Created {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let accepted_key = DataKey::Accepted(id);
+        if env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&accepted_key)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        env.storage().persistent().set(&accepted_key, &true);
+        env.storage().persistent().extend_ttl(
+            &accepted_key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND,
+        );
+        events::accepted(&env, id);
+        Ok(())
+    }
+
+    /// Whether the freelancer has accepted this escrow.
+    pub fn is_accepted(env: Env, id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Accepted(id))
+            .unwrap_or(false)
     }
 
     /// Creates an escrow whose milestones must be released strictly in order
@@ -3350,22 +3463,15 @@ impl Escrow {
         settle(&env, c, freelancer_bps, Some(bond_to_opener), true)
     }
 
-    /// Admin replaces the arbiter panel. `threshold` members must agree on the
-    /// same split before a dispute settles. 1 <= threshold <= len <= 7, no
-    /// duplicate members. Changing the panel mid-dispute is allowed; only
-    /// votes from the new members count toward the threshold from then on.
+    /// Admin bootstraps the arbiter panel when none exists. Replacing an
+    /// existing panel requires `schedule_panel_change` and its timelock.
     pub fn set_panel(env: Env, members: Vec<Address>, threshold: u32) -> Result<(), EscrowError> {
         require_admin(&env)?;
+        if env.storage().instance().has(&DataKey::Panel) {
+            return Err(EscrowError::UpgradeNotReady);
+        }
+        validate_panel(&members, threshold)?;
         let len = members.len();
-        if threshold == 0 || threshold > len || len > PANEL_MAX_MEMBERS {
-            return Err(EscrowError::InvalidPanel);
-        }
-        for i in 0..len {
-            let m = members.get(i).unwrap();
-            if members.slice(i + 1..).iter().any(|x| x == m) {
-                return Err(EscrowError::InvalidPanel);
-            }
-        }
         env.storage()
             .instance()
             .set(&DataKey::Panel, &Panel { members, threshold });
@@ -3373,6 +3479,92 @@ impl Escrow {
         env.events()
             .publish((symbol_short!("panel"),), (len, threshold));
         Ok(())
+    }
+
+    /// Admin schedules a panel change. The new panel only takes effect after
+    /// `PARAM_DELAY_SECS` (48 h) have elapsed. Scheduling again resets the timer.
+    ///
+    /// Event: `("panel_sched",) -> (members, threshold, eta)`
+    pub fn schedule_panel_change(
+        env: Env,
+        members: Vec<Address>,
+        threshold: u32,
+    ) -> Result<(), EscrowError> {
+        require_admin(&env)?;
+        validate_panel(&members, threshold)?;
+        let eta = env
+            .ledger()
+            .timestamp()
+            .checked_add(PARAM_DELAY_SECS)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        let pending = PendingPanelChange {
+            members,
+            threshold,
+            eta,
+        };
+        env.storage().instance().set(&DataKey::PendingPanel, &pending);
+        bump_instance(&env);
+        env.events().publish(
+            (Symbol::new(&env, "panel_sched"),),
+            (pending.members, pending.threshold, eta),
+        );
+        Ok(())
+    }
+
+    /// Admin cancels a scheduled panel change.
+    ///
+    /// Fails with `NoPendingUpgrade` if no change is pending.
+    /// Event: `("panel_cncl",) -> (members, threshold)`
+    pub fn cancel_panel_change(env: Env) -> Result<(), EscrowError> {
+        require_admin(&env)?;
+        let pending: PendingPanelChange = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingPanel)
+            .ok_or(EscrowError::NoPendingUpgrade)?;
+        env.storage().instance().remove(&DataKey::PendingPanel);
+        bump_instance(&env);
+        env.events().publish(
+            (Symbol::new(&env, "panel_cncl"),),
+            (pending.members, pending.threshold),
+        );
+        Ok(())
+    }
+
+    /// Admin executes a scheduled panel change after `PARAM_DELAY_SECS`.
+    ///
+    /// Fails with `NoPendingUpgrade` if no change is pending, or
+    /// `UpgradeNotReady` if the delay has not elapsed.
+    /// Event: `("panel_exec",) -> (members, threshold)`
+    pub fn execute_panel_change(env: Env) -> Result<(), EscrowError> {
+        require_admin(&env)?;
+        let pending: PendingPanelChange = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingPanel)
+            .ok_or(EscrowError::NoPendingUpgrade)?;
+        if env.ledger().timestamp() < pending.eta {
+            return Err(EscrowError::UpgradeNotReady);
+        }
+        env.storage().instance().remove(&DataKey::PendingPanel);
+        env.storage().instance().set(
+            &DataKey::Panel,
+            &Panel {
+                members: pending.members.clone(),
+                threshold: pending.threshold,
+            },
+        );
+        bump_instance(&env);
+        env.events().publish(
+            (Symbol::new(&env, "panel_exec"),),
+            (pending.members, pending.threshold),
+        );
+        Ok(())
+    }
+
+    /// Returns the currently scheduled panel change, or `None` if none is pending.
+    pub fn get_pending_panel_change(env: Env) -> Option<PendingPanelChange> {
+        env.storage().instance().get(&DataKey::PendingPanel)
     }
 
     /// A current panel member votes on a disputed escrow's split: `freelancer_bps`
@@ -4430,6 +4622,8 @@ impl Escrow {
             DataKey::Stream(id),
             DataKey::Amendment(id),
             DataKey::AmendNonce(id),
+            DataKey::AcceptanceRequired(id),
+            DataKey::Accepted(id),
         ];
         for key in keys.iter() {
             extend_if_present(&env, key);
@@ -4899,6 +5093,8 @@ impl Escrow {
             DataKey::Stream(id),
             DataKey::Amendment(id),
             DataKey::AmendNonce(id),
+            DataKey::AcceptanceRequired(id),
+            DataKey::Accepted(id),
             DataKey::MilestoneDue(id),
             DataKey::DisputeOpenedAt(id),
             DataKey::Evidence(id),
@@ -5243,6 +5439,11 @@ mod events {
                 milestone_count: c.milestones.len(),
             },
         );
+    }
+
+    /// Emits `(EVENT_SCHEMA_V, "accepted", id)` when the freelancer accepts.
+    pub fn accepted(env: &Env, id: u64) {
+        env.events().publish(escrow_topic(symbol_short!("accepted"), id), true);
     }
 
     /// Emits `(EVENT_SCHEMA_V, "deposit", c.id)` with a [`DepositEvent`] payload.

@@ -28,14 +28,15 @@ Machine-readable details are in [deployments/testnet.json](deployments/testnet.j
 | --- | --- | --- |
 | `initialize(admin)` | admin | One-time setup |
 | `create_contract(client, freelancer, token, milestone_amounts) -> u64` | client | Create an escrow with up to 20 milestones. Rejects self-referential parties (client, freelancer or token equal to the contract address), the admin as client or freelancer, milestones below `MIN_MILESTONE_AMOUNT` (1 000 000), and totals above `MAX_ESCROW_TOTAL` (10¹⁸). Validation order: parties → milestones → amounts. |
-| `create_and_fund(client, freelancer, token, milestone_amounts) -> u64` | client | Validate, create and fully fund an escrow atomically (one signature, one escrow write; same validation as `create_contract`); emits `created` then `deposit` with the two-step payloads |
+| `create_and_fund(client, freelancer, token, milestone_amounts) -> u64` | client + freelancer | Validate, create, accept and fully fund an escrow atomically (both signatures, one escrow write; same validation as `create_contract`); emits `created`, `accepted`, then `deposit` |
+| `accept_escrow(id)` / `is_accepted(id)` | freelancer / - | The named freelancer accepts while `Created`; repeating acceptance is a no-op. New escrows require acceptance before funding; legacy escrows without the marker retain prior behavior |
 | `create_contract_sequential(client, freelancer, token, milestone_amounts) -> u64` | client | Same as `create_contract`, but milestones must be released strictly in order (`OutOfOrder` (`28`) otherwise); emits `("seq", id) -> true` |
 | `create_stream(client, freelancer, token, amount, start, end) -> u64` | client | One-milestone escrow vesting linearly from `start` to `end` (`end - start >= 1 hour`, else `InvalidSchedule` (`50`)); funded with `deposit_funds`; milestone releases and `cancel_contract` return `InvalidStatus` |
 | `withdraw_vested(id) -> i128` | freelancer | Withdraw vested-but-unwithdrawn pay from a `Funded` stream; completes the escrow when fully vested. Emits `("stream_wd", id) -> amount` |
 | `stop_stream(id)` | client | Stop the stream: vested-but-unwithdrawn to the freelancer, unvested remainder refunded, escrow `Cancelled`. Emits `("stream_st", id) -> (to_freelancer, to_client)` |
 | `vested(id)`, `get_stream(id)` | - | Vested amount (`amount * (min(now, stop_or_end) - start) / (end - start)`, overflow-safe) and the `Stream { start, end, withdrawn, stopped_at }` schedule |
-| `deposit_funds(id, amount)` | client | Transfer tokens into escrow (status must be `Created`, cannot exceed total) |
-| `deposit_from(id, funder, amount)` | funder | Any address funds the escrow (same checks as `deposit_funds`); contributions are tracked per funder (max 10, else `TooManyFunders` (`34`)) and refunds from `cancel_contract` / the client share of a dispute are split pro-rata among funders, rounding remainder to the largest funder. `deposit` event payload is `(funder, amount)` |
+| `deposit_funds(id, amount)` | client | Transfer tokens into escrow after freelancer acceptance (status must be `Created`, cannot exceed total) |
+| `deposit_from(id, funder, amount)` | funder | Any address funds an accepted escrow (same checks as `deposit_funds`); contributions are tracked per funder (max 10, else `TooManyFunders` (`34`)) and refunds from `cancel_contract` / the client share of a dispute are split pro-rata among funders, rounding remainder to the largest funder. `deposit` event payload is `(funder, amount)` |
 | `withdraw_deposit(id, funder, amount)` | funder | Withdraw part or all of a funder's own contribution while the escrow is `Created` (not frozen, gated by `PAUSE_DEPOSIT`); rejects `amount <= 0` or above the funder's contribution with `InvalidAmount`, removes the funder at zero, reduces `funded_amount` and liability, and clears any pending settlement proposal. Emits `("wd_dep", id) -> (funder, amount, funded_amount)` |
 | `set_team_split(id, payees)` | freelancer | Configure 1-5 fixed-bps payee shares (sum 10,000) while `Created` and before any deposit (`InvalidSplitConfig` (`27`) otherwise); emits `("team", id) -> len` |
 | `release_milestone(id, index)` | client | Pay the milestone to the team split if set, otherwise the freelancer (or their payout address) |
@@ -157,6 +158,7 @@ Core lifecycle events are versioned and structured: escrow events use topics
 | init | `(1, "init")` | `admin: Address` | `initialize` |
 | paused | `(1, "paused")` | `bool` | `set_paused` |
 | created | `(1, "created", id)` | `CreatedEvent { client, freelancer, token, total, milestone_count }` | `create_contract`, `create_contract_sequential`, `create_and_fund` |
+| accepted | `(1, "accepted", id)` | `true` | `accept_escrow` (first acceptance), `create_and_fund` |
 | deposit | `(1, "deposit", id)` | `DepositEvent { from, amount, funded_amount, status }` | `deposit_funds`, `deposit_from`, `create_and_fund` |
 | release | `(1, "release", id)` | `ReleaseEvent { index, amount, to, released_amount, status, fee }` | `release_milestone`, `release_milestones` (one per milestone) |
 | complete | `(1, "complete", id)` | `CompletedEvent { released_amount }` | exactly once, when the last milestone is released (single, batch or partial release) |
