@@ -746,6 +746,8 @@ enum DataKey {
     Funders(u64),
     FundBy(u64),
     ChangeOrder(u64),
+    /// Proposed due dates for a pending change order's appended milestones.
+    ChangeOrderDue(u64),
     MilestonePaid(u64, u32),
     Terms(u64),
     MilestoneSpecs(u64),
@@ -3988,6 +3990,86 @@ impl Escrow {
         env.storage()
             .persistent()
             .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::ChangeOrderDue(id));
+        env.events()
+            .publish((symbol_short!("chg_prop"), id), (added, added_total));
+        Ok(())
+    }
+
+    /// Like `propose_change_order`, carrying due dates for appended milestones.
+    /// Escrows with due dates need exactly one strictly increasing date per
+    /// appended milestone, later than the last existing date; escrows without
+    /// due dates need an empty `due_dates`. Else `InvalidMetadata`.
+    pub fn propose_change_order_with_due(
+        env: Env,
+        id: u64,
+        amounts: Vec<i128>,
+        due_dates: Vec<u64>,
+    ) -> Result<(), EscrowError> {
+        require_not_paused(&env, PAUSE_CREATE)?;
+        let c = load(&env, id)?;
+        require_not_frozen(&env, id)?;
+        if is_stream(&env, id) {
+            return Err(EscrowError::InvalidStatus);
+        }
+        c.client.require_auth();
+        if !matches!(
+            c.status,
+            ContractStatus::Created | ContractStatus::Funded | ContractStatus::Completed
+        ) {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let added = amounts.len();
+        if added == 0 || c.milestones.len() + added > MAX_MILESTONES {
+            return Err(EscrowError::InvalidMilestones);
+        }
+        let existing: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::MilestoneDue(id))
+            .unwrap_or_else(|| Vec::new(&env));
+        if existing.is_empty() {
+            if !due_dates.is_empty() {
+                return Err(EscrowError::InvalidMetadata);
+            }
+        } else {
+            if due_dates.len() != added {
+                return Err(EscrowError::InvalidMetadata);
+            }
+            let mut previous = existing.last().unwrap_or(0);
+            for due in due_dates.iter() {
+                if due <= previous {
+                    return Err(EscrowError::InvalidMetadata);
+                }
+                previous = due;
+            }
+        }
+        let added_total = checked_milestone_total(&amounts)?;
+        let new_total = c
+            .total_amount
+            .checked_add(added_total)
+            .ok_or(EscrowError::InvalidAmount)?;
+        if new_total > MAX_ESCROW_TOTAL {
+            return Err(EscrowError::InvalidAmount);
+        }
+        let key = DataKey::ChangeOrder(id);
+        env.storage().persistent().set(&key, &amounts);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        let due_key = DataKey::ChangeOrderDue(id);
+        if due_dates.is_empty() {
+            env.storage().persistent().remove(&due_key);
+        } else {
+            env.storage().persistent().set(&due_key, &due_dates);
+            env.storage().persistent().extend_ttl(
+                &due_key,
+                PERSISTENT_TTL_THRESHOLD,
+                PERSISTENT_TTL_EXTEND,
+            );
+        }
         env.events()
             .publish((symbol_short!("chg_prop"), id), (added, added_total));
         Ok(())
@@ -4044,6 +4126,30 @@ impl Escrow {
                 released: false,
             });
         }
+        if let Some(due_dates) = env
+            .storage()
+            .persistent()
+            .get::<_, Vec<u64>>(&DataKey::ChangeOrderDue(id))
+        {
+            let mut dates: Vec<u64> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::MilestoneDue(id))
+                .unwrap_or_else(|| Vec::new(&env));
+            for due in due_dates.iter() {
+                dates.push_back(due);
+            }
+            let due_key = DataKey::MilestoneDue(id);
+            env.storage().persistent().set(&due_key, &dates);
+            env.storage().persistent().extend_ttl(
+                &due_key,
+                PERSISTENT_TTL_THRESHOLD,
+                PERSISTENT_TTL_EXTEND,
+            );
+            env.storage()
+                .persistent()
+                .remove(&DataKey::ChangeOrderDue(id));
+        }
         c.total_amount = new_total;
         // Dedicated, guarded reopen (not part of the normal lifecycle machine):
         // only Created / Funded / Completed may return to Created.
@@ -4087,6 +4193,9 @@ impl Escrow {
             return Err(EscrowError::ChangeOrderNotFound);
         }
         env.storage().persistent().remove(&key);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::ChangeOrderDue(id));
         env.events().publish((symbol_short!("chg_rej"), id), ());
         Ok(())
     }
@@ -4889,6 +4998,7 @@ impl Escrow {
             DataKey::Bonus(id),
             DataKey::Votes(id),
             DataKey::ChangeOrder(id),
+            DataKey::ChangeOrderDue(id),
             DataKey::Resigned(id),
             DataKey::Rating(id),
             DataKey::RatingWeight(id),
@@ -5390,6 +5500,7 @@ impl Escrow {
             DataKey::Bonus(id),
             DataKey::Votes(id),
             DataKey::ChangeOrder(id),
+            DataKey::ChangeOrderDue(id),
             DataKey::Stream(id),
             DataKey::StreamCliff(id),
             DataKey::Amendment(id),

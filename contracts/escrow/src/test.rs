@@ -10195,6 +10195,7 @@ fn withdraw_deposit_blocked_in_non_created_frozen_and_paused_states() {
     );
 }
 
+            | DataKey::ChangeOrderDue(_)
         | DataKey::Evidence(_)
         | DataKey::StreamCliff(_) => {}
         ("DataKey::StreamCliff", DataKey::StreamCliff(1), "AAAAEAAAAAEAAAACAAAADwAAAAtTdHJlYW1DbGlmZgAAAAAFAAAAAAAAAAE="),
@@ -12465,4 +12466,68 @@ fn budget_team_split_release() {
         mem < BUDGET_TEAM_SPLIT_RELEASE_MAX_MEM,
         "team_split_release mem {mem} exceeded ceiling {BUDGET_TEAM_SPLIT_RELEASE_MAX_MEM}"
     );
+}
+
+
+#[test]
+fn change_order_due_appended_milestone_reclaimable_when_overdue() {
+    let s = setup();
+    let id = due_fixture(&s);
+    s.escrow.deposit_funds(&id, &(300 * U));
+    s.escrow.propose_change_order_with_due(
+        &id,
+        &vec![&s.env, 50 * U],
+        &vec![&s.env, 30_000u64],
+    );
+    s.escrow.accept_change_order(&id);
+    assert_eq!(s.escrow.get_milestone_due(&id, &2), Some(30_000));
+    s.escrow.deposit_funds(&id, &(50 * U));
+    at_time(&s.env, 30_001);
+    s.escrow.reclaim_overdue(&id, &2);
+    assert_eq!(s.escrow.get_contract(&id).total_amount, 300 * U);
+}
+
+#[test]
+fn change_order_due_rejects_mismatched_and_non_increasing() {
+    let s = setup();
+    let id = due_fixture(&s);
+    for dates in [
+        Vec::new(&s.env),
+        vec![&s.env, 30_000u64, 40_000u64],
+        vec![&s.env, 20_000u64],
+        vec![&s.env, 19_999u64],
+    ] {
+        assert_eq!(
+            s.escrow
+                .try_propose_change_order_with_due(&id, &vec![&s.env, 50 * U], &dates),
+            Err(Ok(EscrowError::InvalidMetadata))
+        );
+    }
+    assert_eq!(
+        s.escrow.try_propose_change_order_with_due(
+            &id,
+            &vec![&s.env, 50 * U, 50 * U],
+            &vec![&s.env, 40_000u64, 30_000u64],
+        ),
+        Err(Ok(EscrowError::InvalidMetadata))
+    );
+}
+
+#[test]
+fn change_order_due_undated_escrow_plain_and_empty_dates() {
+    let s = setup();
+    let id = two_milestone_escrow(&s);
+    assert_eq!(
+        s.escrow.try_propose_change_order_with_due(
+            &id,
+            &vec![&s.env, 50 * U],
+            &vec![&s.env, 30_000u64],
+        ),
+        Err(Ok(EscrowError::InvalidMetadata))
+    );
+    s.escrow.propose_change_order_with_due(&id, &vec![&s.env, 50 * U], &Vec::new(&s.env));
+    s.escrow.reject_change_order(&id);
+    s.escrow.propose_change_order(&id, &vec![&s.env, 50 * U]);
+    s.escrow.accept_change_order(&id);
+    assert_eq!(s.escrow.get_milestone_due(&id, &2), None);
 }
