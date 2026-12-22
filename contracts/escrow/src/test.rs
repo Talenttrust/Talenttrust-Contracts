@@ -11712,3 +11712,149 @@ fn stream_withdraw_and_stop_rejected_while_disputed() {
         amount + dispute_bond(amount)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Sequential ordering skips reclaimed milestones (#1904)
+// ---------------------------------------------------------------------------
+
+fn sequential_due_fixture(s: &Setup, amounts: &[i128], due_dates: &[u64]) -> u64 {
+    let mut ms = Vec::new(&s.env);
+    for a in amounts {
+        ms.push_back(*a);
+    }
+    let id = s.escrow.create_contract_sequential(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &ms,
+    );
+    let mut dates = Vec::new(&s.env);
+    for d in due_dates {
+        dates.push_back(*d);
+    }
+    s.escrow.set_milestone_due(&id, &dates);
+    let total: i128 = amounts.iter().sum();
+    s.escrow.deposit_funds(&id, &total);
+    id
+}
+
+#[test]
+fn sequential_reclaim_allows_release_milestone_and_updates_queries() {
+    let s = setup();
+    let id = sequential_due_fixture(&s, &[100 * U, 200 * U, 300 * U], &[10_000, 20_000, 30_000]);
+
+    assert_eq!(s.escrow.next_releasable(&id), Some(0));
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, Some(0));
+
+    // Reclaim milestone 0 once overdue.
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+
+    // Queries skip reclaimed milestone 0 and point to milestone 1.
+    assert_eq!(s.escrow.next_releasable(&id), Some(1));
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, Some(1));
+
+    // Milestone 2 is still out of order while milestone 1 is unreleased.
+    assert_eq!(
+        s.escrow.try_release_milestone(&id, &2),
+        Err(Ok(EscrowError::OutOfOrder))
+    );
+
+    // Milestone 1 can now be released, advancing queries to milestone 2.
+    s.escrow.release_milestone(&id, &1);
+    assert_eq!(s.token.balance(&s.freelancer), 200 * U);
+    assert_eq!(s.escrow.next_releasable(&id), Some(2));
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, Some(2));
+
+    // Releasing milestone 2 leaves no releasable or unreleased milestones.
+    s.escrow.release_milestone(&id, &2);
+    assert_eq!(s.token.balance(&s.freelancer), 500 * U);
+    assert_eq!(s.escrow.next_releasable(&id), None);
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, None);
+}
+
+#[test]
+fn sequential_reclaim_allows_partial_release() {
+    let s = setup();
+    let id = sequential_due_fixture(&s, &[100 * U, 200 * U, 300 * U], &[10_000, 20_000, 30_000]);
+
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+
+    // Out-of-order partial release on milestone 2 is still rejected.
+    assert_eq!(
+        s.escrow.try_release_partial(&id, &2, &(50 * U)),
+        Err(Ok(EscrowError::OutOfOrder))
+    );
+
+    // Partial release on milestone 1 succeeds.
+    s.escrow.release_partial(&id, &1, &(80 * U));
+    assert_eq!(s.token.balance(&s.freelancer), 80 * U);
+    assert_eq!(s.escrow.next_releasable(&id), Some(1));
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, Some(1));
+
+    // Finishing milestone 1 advances next_releasable to 2.
+    s.escrow.release_partial(&id, &1, &(120 * U));
+    assert_eq!(s.token.balance(&s.freelancer), 200 * U);
+    assert_eq!(s.escrow.next_releasable(&id), Some(2));
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, Some(2));
+}
+
+#[test]
+fn sequential_reclaim_allows_claim_milestone() {
+    let s = setup();
+    let id = sequential_due_fixture(&s, &[100 * U, 200 * U, 300 * U], &[10_000, 20_000, 30_000]);
+
+    // Freelancer submits milestones 1 and 2 before milestone 0 is reclaimed.
+    at_time(&s.env, 5_000);
+    s.escrow.submit_milestone(&id, &1);
+    s.escrow.submit_milestone(&id, &2);
+
+    // Reclaim overdue milestone 0.
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+
+    // Advance past review window.
+    let review = s.escrow.get_review_window(&id);
+    at_time(&s.env, 5_000 + review + 1);
+
+    // Claiming milestone 2 is still out of order while milestone 1 is unclaimed.
+    assert_eq!(
+        s.escrow.try_claim_milestone(&id, &2),
+        Err(Ok(EscrowError::OutOfOrder))
+    );
+
+    // Claiming milestone 1 succeeds and advances queries to milestone 2.
+    s.escrow.claim_milestone(&id, &1);
+    assert_eq!(s.token.balance(&s.freelancer), 200 * U);
+    assert_eq!(s.escrow.next_releasable(&id), Some(2));
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, Some(2));
+
+    // Claiming milestone 2 now succeeds as well.
+    s.escrow.claim_milestone(&id, &2);
+    assert_eq!(s.token.balance(&s.freelancer), 500 * U);
+    assert_eq!(s.escrow.next_releasable(&id), None);
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, None);
+}
+
+#[test]
+fn sequential_reclaim_allows_batch_release_of_later_milestones() {
+    let s = setup();
+    let id = sequential_due_fixture(&s, &[100 * U, 200 * U, 300 * U], &[10_000, 20_000, 30_000]);
+
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+
+    // Skipping un-reclaimed milestone 1 in a batch still fails with OutOfOrder.
+    assert_eq!(
+        s.escrow.try_release_milestones(&id, &vec![&s.env, 2u32]),
+        Err(Ok(EscrowError::OutOfOrder))
+    );
+
+    // Batch releasing milestones 1 and 2 succeeds when milestone 0 is reclaimed.
+    let paid = s.escrow.release_milestones(&id, &vec![&s.env, 1u32, 2u32]);
+    assert_eq!(paid, 500 * U);
+    assert_eq!(s.token.balance(&s.freelancer), 500 * U);
+    assert_eq!(s.escrow.next_releasable(&id), None);
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, None);
+}
