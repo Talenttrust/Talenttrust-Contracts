@@ -4508,6 +4508,45 @@ fn pro_rata_rounding_remainder_goes_to_largest_funder() {
 }
 
 #[test]
+fn refund_events_per_funder() {
+    let s = setup();
+    let sponsor = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&sponsor, &(10 * U));
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 1_000_000i128, 2_000_001i128],
+    );
+    s.escrow.deposit_from(&id, &sponsor, &1_000_001);
+    s.escrow.deposit_funds(&id, &2_000_000);
+    s.escrow.release_milestone(&id, &0);
+    s.escrow.cancel_contract(&id);
+
+    let refunds: std::vec::Vec<RefundEvent> = escrow_events(&s)
+        .into_iter()
+        .filter(|(topics, _)| {
+            topics.len() == 3
+                && u32::try_from_val(&s.env, &topics.get(0).unwrap()) == Ok(EVENT_SCHEMA_V)
+                && Symbol::try_from_val(&s.env, &topics.get(1).unwrap())
+                    == Ok(Symbol::new(&s.env, "refund"))
+                && u64::try_from_val(&s.env, &topics.get(2).unwrap()) == Ok(id)
+        })
+        .map(|(_, data)| RefundEvent::try_from_val(&s.env, &data).unwrap())
+        .collect();
+
+    assert_eq!(refunds.len(), 2);
+    let sum: i128 = refunds.iter().map(|r| r.amount).sum();
+    assert_eq!(sum, 2_000_001);
+    assert!(refunds.iter().any(|r| r.to == s.client && r.amount == 1_333_334));
+    assert!(refunds.iter().any(|r| r.to == sponsor && r.amount == 666_667));
+
+    let cancel: CancelEvent = last_escrow_event(&s, "cancel", id).unwrap();
+    assert_eq!(cancel.to, s.client);
+    assert_eq!(cancel.refund, 2_000_001);
+}
+
+#[test]
 fn deposit_from_respects_freeze_and_status() {
     let s = setup();
     let sponsor = Address::generate(&s.env);

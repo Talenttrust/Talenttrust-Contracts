@@ -397,12 +397,22 @@ pub struct ResolvedEvent {
 
 /// `(1, "cancel", id)` — the client cancelled; `refund` went back to the
 /// funders (the client, or pro-rata to sponsors, see `get_funders`).
+/// `to` is the client of record (kept for backward compatibility); see
+/// `RefundEvent` for the per-recipient refund breakdown.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CancelEvent {
     pub refund: i128,
     pub to: Address,
     pub status: ContractStatus,
+}
+
+/// `(1, "refund", id)` — a refund transfer to a single recipient.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefundEvent {
+    pub to: Address,
+    pub amount: i128,
 }
 
 /// `(1, "rep", id)` — the client rated the freelancer.
@@ -1840,8 +1850,10 @@ fn refund_funders(env: &Env, c: &EscrowContract, refund: i128) -> Result<(), Esc
     let total_funded = c.funded_amount;
     if funders.is_empty() || total_funded <= 0 {
         transfer_checked(env, &c.token, &this, &c.client, refund)?;
+        events::refund(env, c.id, &c.client, refund);
         return Ok(());
     }
+    let mut payouts: Map<Address, i128> = Map::new(env);
     let mut remaining = refund;
     let mut largest: Option<Address> = None;
     let mut largest_amt: i128 = -1;
@@ -1850,12 +1862,10 @@ fn refund_funders(env: &Env, c: &EscrowContract, refund: i128) -> Result<(), Esc
             .checked_mul(refund)
             .ok_or(EscrowError::ArithmeticOverflow)?
             / total_funded;
-        if share > 0 {
-            transfer_checked(env, &c.token, &this, &funder, share)?;
-            remaining = remaining
-                .checked_sub(share)
-                .ok_or(EscrowError::ArithmeticOverflow)?;
-        }
+        payouts.set(funder.clone(), share);
+        remaining = remaining
+            .checked_sub(share)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
         if contribution > largest_amt {
             largest_amt = contribution;
             largest = Some(funder);
@@ -1863,7 +1873,14 @@ fn refund_funders(env: &Env, c: &EscrowContract, refund: i128) -> Result<(), Esc
     }
     if remaining > 0 {
         let to = largest.unwrap_or_else(|| c.client.clone());
-        transfer_checked(env, &c.token, &this, &to, remaining)?;
+        let prev = payouts.get(to.clone()).unwrap_or(0);
+        payouts.set(to, prev.checked_add(remaining).ok_or(EscrowError::ArithmeticOverflow)?);
+    }
+    for (funder, amount) in payouts.iter() {
+        if amount > 0 {
+            transfer_checked(env, &c.token, &this, &funder, amount)?;
+            events::refund(env, c.id, &funder, amount);
+        }
     }
     Ok(())
 }
@@ -1890,8 +1907,10 @@ fn refund_funders_shrink(
     let total_funded = c.funded_amount;
     if funders.is_empty() || total_funded <= 0 {
         transfer_checked(env, &c.token, &this, &c.client, refund)?;
+        events::refund(env, c.id, &c.client, refund);
         return Ok(());
     }
+    let mut payouts: Map<Address, i128> = Map::new(env);
     let mut remaining = refund;
     let mut largest: Option<Address> = None;
     let mut largest_amt: i128 = -1;
@@ -1901,12 +1920,10 @@ fn refund_funders_shrink(
             .checked_mul(refund)
             .ok_or(EscrowError::ArithmeticOverflow)?
             / total_funded;
-        if share > 0 {
-            transfer_checked(env, &c.token, &this, &funder, share)?;
-            remaining = remaining
-                .checked_sub(share)
-                .ok_or(EscrowError::ArithmeticOverflow)?;
-        }
+        payouts.set(funder.clone(), share);
+        remaining = remaining
+            .checked_sub(share)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
         let kept = contribution
             .checked_sub(share)
             .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -1918,10 +1935,15 @@ fn refund_funders_shrink(
     }
     if remaining > 0 {
         let to = largest.clone().unwrap_or_else(|| c.client.clone());
-        transfer_checked(env, &c.token, &this, &to, remaining)?;
-        if let Some(funder) = largest {
-            let kept = left.get(funder.clone()).unwrap_or(0);
-            left.set(funder, kept.saturating_sub(remaining).max(0));
+        let prev = payouts.get(to.clone()).unwrap_or(0);
+        payouts.set(to.clone(), prev.checked_add(remaining).ok_or(EscrowError::ArithmeticOverflow)?);
+        let kept = left.get(to.clone()).unwrap_or(0);
+        left.set(to, kept.saturating_sub(remaining).max(0));
+    }
+    for (funder, amount) in payouts.iter() {
+        if amount > 0 {
+            transfer_checked(env, &c.token, &this, &funder, amount)?;
+            events::refund(env, c.id, &funder, amount);
         }
     }
     env.storage().persistent().set(&key, &left);
@@ -5332,6 +5354,19 @@ mod events {
                 refund,
                 to: c.client.clone(),
                 status: c.status,
+            },
+        );
+    }
+
+    /// Emits `(EVENT_SCHEMA_V, "refund", id)` with a [`RefundEvent`] payload.
+    ///
+    /// Returns `()`; performs no storage reads and cannot fail.
+    pub fn refund(env: &Env, id: u64, to: &Address, amount: i128) {
+        env.events().publish(
+            escrow_topic(symbol_short!("refund"), id),
+            RefundEvent {
+                to: to.clone(),
+                amount,
             },
         );
     }
