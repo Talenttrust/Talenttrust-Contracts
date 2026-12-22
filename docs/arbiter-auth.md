@@ -14,7 +14,7 @@ The escrow contract recognises four participant addresses:
 
 | Role | Description |
 |------|-------------|
-| **Admin** | Contract deployer / governance key. Controls pause, emergency, protocol-fee, and admin-rotation. Has **no** role in individual escrow contracts. |
+| **Admin** | Contract deployer / governance key. Controls pause, emergency, protocol-fee, panel governance, and admin-rotation. Has **no** role in individual escrow contracts. |
 | **Client** | The party funding an escrow contract. Creates contracts and pays milestone deposits. |
 | **Freelancer** | The party delivering work. Receives milestone payouts upon release. |
 | **Arbiter** | An optional, independent third party stored per-contract in `Contract.arbiter: Option<Address>`. Participates in milestone approval, dispute raising, dispute resolution, and finalization depending on the `ReleaseAuthorization` mode. |
@@ -261,6 +261,28 @@ credit is granted to the freelancer so the client can later call `issue_reputati
 
 ---
 
+### 5.3 High-Value Dispute Panel Changes
+
+The admin may install the initial M-of-N panel directly with `set_panel`, but
+only while no panel exists. Replacing an installed panel directly returns
+`UpgradeNotReady`; use the timelocked flow instead:
+
+1. `schedule_panel_change(members, threshold)` validates the proposed panel
+   (1–7 unique members, with `1 <= threshold <= members.len()`) and stores it
+   with an execution time `PARAM_DELAY_SECS` (48 hours) in the future.
+2. `execute_panel_change()` installs it only once that time has elapsed.
+   `cancel_panel_change()` removes the pending change. Scheduling another change
+   resets the delay.
+3. Until execution, the installed panel remains active and votes are counted
+   against its members. After execution, removed members' old votes no longer
+   count; votes from newly added members count as usual.
+
+The read-only `get_pending_panel_change()` returns the scheduled members,
+threshold, and execution time, or `None`. The flow emits `panel_sched`,
+`panel_cncl`, and `panel_exec` events.
+
+---
+
 ## 6. Finalization
 
 **Entrypoint:** `finalize_contract` → `finalize::finalize_contract_impl`
@@ -298,6 +320,7 @@ all further contract-specific mutations fail with `AlreadyFinalized`.
 |------------|-------------|----------|
 | `initialize` | Admin | ❌ |
 | `bind_settlement_token` | Admin | ❌ |
+| `set_panel` / `schedule_panel_change` / `cancel_panel_change` / `execute_panel_change` | Admin | ❌ |
 | `deposit_funds` | Client only | ❌ |
 | `refund_unreleased_milestones` | Client only | ❌ |
 | `cancel_contract` | Client only | ❌ |
@@ -481,6 +504,9 @@ The following table consolidates every guard that rejects an arbiter (or rejects
 | `resolve_dispute` | Contract not `Disputed` | `InvalidStatusTransition` |
 | `resolve_dispute` | Caller ≠ assigned arbiter | `UnauthorizedRole` |
 | `resolve_dispute` | Split amounts don't conserve available balance | `InvalidDisputeSplit` |
+| `set_panel` | A panel already exists | `UpgradeNotReady` |
+| `schedule_panel_change` | Threshold or membership list is invalid | `InvalidPanel` |
+| `execute_panel_change` | The scheduled delay has not elapsed | `UpgradeNotReady` |
 | `finalize_contract` | Caller is not client, freelancer, or arbiter | `UnauthorizedRole` |
 | `finalize_contract` | Contract not `Completed`/`Disputed` | `InvalidStatusTransition` |
 
@@ -496,6 +522,7 @@ The following table consolidates every guard that rejects an arbiter (or rejects
 | `release_milestone` | `contracts/escrow/src/lib.rs` | L690–L900 |
 | `raise_dispute` | `contracts/escrow/src/lib.rs` | L2184–L2229 |
 | `resolve_dispute` | `contracts/escrow/src/lib.rs` | L2263–L2322 |
+| Panel management | `contracts/escrow/src/lib.rs` | `set_panel`, `schedule_panel_change`, `cancel_panel_change`, `execute_panel_change` |
 | `finalize_contract` → `finalize_contract_impl` | `contracts/escrow/src/finalize.rs` | L140–L168 |
 | `ReleaseAuthorization` enum | `contracts/escrow/src/types.rs` | L246–L256 |
 | `ContractStatus` enum | `contracts/escrow/src/types.rs` | L200–L210 |
