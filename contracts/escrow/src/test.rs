@@ -7145,6 +7145,54 @@ mod flaky_token {
     }
 }
 
+mod blocked_token {
+    use soroban_sdk::{symbol_short, Address, Env, Map};
+
+    /// Token whose `transfer` traps when the recipient is flagged blocked,
+    /// modelling a deauthorized / missing trustline on a Stellar asset. Every
+    /// other transfer moves balances exactly, so only the escrow's claimable
+    /// fallback (not a fee-on-transfer mismatch) is exercised.
+    #[soroban_sdk::contract]
+    pub struct MockBlockedToken;
+
+    #[soroban_sdk::contractimpl]
+    impl MockBlockedToken {
+        pub fn mint(env: Env, to: Address, amount: i128) {
+            let b: i128 = env.storage().persistent().get(&to).unwrap_or(0);
+            env.storage().persistent().set(&to, &(b + amount));
+        }
+
+        pub fn set_blocked(env: Env, id: Address, blocked: bool) {
+            let mut m: Map<Address, bool> = env
+                .storage()
+                .instance()
+                .get(&symbol_short!("blk"))
+                .unwrap_or_else(|| Map::new(&env));
+            m.set(id, blocked);
+            env.storage().instance().set(&symbol_short!("blk"), &m);
+        }
+
+        pub fn balance(env: Env, id: Address) -> i128 {
+            env.storage().persistent().get(&id).unwrap_or(0)
+        }
+
+        pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+            let m: Map<Address, bool> = env
+                .storage()
+                .instance()
+                .get(&symbol_short!("blk"))
+                .unwrap_or_else(|| Map::new(&env));
+            if m.get(to.clone()).unwrap_or(false) {
+                panic!("recipient blocked");
+            }
+            let fb: i128 = env.storage().persistent().get(&from).unwrap_or(0);
+            env.storage().persistent().set(&from, &(fb - amount));
+            let tb: i128 = env.storage().persistent().get(&to).unwrap_or(0);
+            env.storage().persistent().set(&to, &(tb + amount));
+        }
+    }
+}
+
 fn escrow_with_token(env: &Env, token: &Address) -> (EscrowClient<'static>, Address, Address) {
     let admin = Address::generate(env);
     let client = Address::generate(env);
@@ -7228,6 +7276,159 @@ fn well_behaved_token_moves_exact_amounts() {
     s.escrow.cancel_contract(&id);
     assert_eq!(s.token.balance(&s.escrow.address), 0);
     assert_eq!(s.token.balance(&s.client), 900 * U);
+}
+
+// ---------------------------------------------------------------------------
+// Claimable payout fallback (#claimable-payout-fallback)
+// ---------------------------------------------------------------------------
+
+/// Finds the payload of the first versioned `(EVENT_SCHEMA_V, "claimable")` event.
+///
+/// Only the events of the latest contract invocation are available, so call this
+/// immediately after the payout that should record the credit.
+fn claimable_event_payload(env: &Env) -> ClaimableEvent {
+    let want = Symbol::new(env, "claimable");
+    env.events()
+        .all()
+        .iter()
+        .find_map(|ev| {
+            let topics = &ev.1;
+            if topics.len() == 2
+                && u32::try_from_val(env, &topics.get(0).unwrap()) == Ok(EVENT_SCHEMA_V)
+                && Symbol::try_from_val(env, &topics.get(1).unwrap()) == Ok(want.clone())
+            {
+                Some(ClaimableEvent::try_from_val(env, &ev.2).expect("decode claimable event"))
+            } else {
+                None
+            }
+        })
+        .expect("versioned claimable event")
+}
+
+#[test]
+fn claimable_release_records_credit_and_claim_pays_once() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let token = env.register(blocked_token::MockBlockedToken, ());
+    let (escrow, client, freelancer) = escrow_with_token(&env, &token);
+    let t = blocked_token::MockBlockedTokenClient::new(&env, &token);
+    t.mint(&client, &(1_000 * U));
+    let id = escrow.create_contract(&client, &freelancer, &token, &vec![&env, 100 * U]);
+    escrow.deposit_funds(&id, &(100 * U));
+
+    // The payee cannot receive, yet the release still completes. Read the
+    // versioned claimable event first: `events().all()` only holds the events of
+    // the latest contract invocation, so any later escrow call would wipe it.
+    t.set_blocked(&freelancer, &true);
+    escrow.release_milestone(&id, &0);
+    let claimed = claimable_event_payload(&env);
+    assert_eq!(
+        claimed,
+        ClaimableEvent {
+            recipient: freelancer.clone(),
+            token: token.clone(),
+            amount: 100 * U,
+        }
+    );
+
+    assert!(escrow.get_contract(&id).milestones.get(0).unwrap().released);
+    assert_eq!(escrow.get_claimable(&freelancer, &token), 100 * U);
+
+    // The funds stay with the contract and the liability still covers them, so
+    // the admin cannot sweep the unclaimed credit as surplus.
+    assert_eq!(t.balance(&escrow.address), 100 * U);
+    assert_eq!(escrow.get_liability(&token), 100 * U);
+    let sink = Address::generate(&env);
+    assert_eq!(
+        escrow.try_sweep_surplus(&token, &sink),
+        Err(Ok(EscrowError::NoSurplus))
+    );
+
+    // Once the payee can receive again, the credit is paid exactly once.
+    t.set_blocked(&freelancer, &false);
+    assert_eq!(escrow.claim_funds(&freelancer, &token), 100 * U);
+    assert_eq!(escrow.get_claimable(&freelancer, &token), 0);
+    assert_eq!(escrow.get_liability(&token), 0);
+    assert_eq!(t.balance(&freelancer), 100 * U);
+    assert_eq!(t.balance(&escrow.address), 0);
+
+    // A second claim has nothing left to pay.
+    assert_eq!(escrow.claim_funds(&freelancer, &token), 0);
+}
+
+#[test]
+fn claimable_team_split_pays_reachable_payees_and_credits_blocked() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let token = env.register(blocked_token::MockBlockedToken, ());
+    let (escrow, client, freelancer) = escrow_with_token(&env, &token);
+    let t = blocked_token::MockBlockedTokenClient::new(&env, &token);
+    t.mint(&client, &(1_000 * U));
+    let id = escrow.create_contract(&client, &freelancer, &token, &vec![&env, 100 * U]);
+    let teammate_a = Address::generate(&env);
+    let teammate_b = Address::generate(&env);
+    let payees = vec![
+        &env,
+        (freelancer.clone(), 5_000u32),
+        (teammate_a.clone(), 3_000u32),
+        (teammate_b.clone(), 2_000u32),
+    ];
+    escrow.set_team_split(&id, &payees);
+    escrow.deposit_funds(&id, &(100 * U));
+
+    // Only one teammate cannot receive; the split no longer blocks the release.
+    t.set_blocked(&teammate_b, &true);
+    escrow.release_milestone(&id, &0);
+
+    assert_eq!(t.balance(&freelancer), 50 * U);
+    assert_eq!(t.balance(&teammate_a), 30 * U);
+    assert_eq!(t.balance(&teammate_b), 0);
+    assert_eq!(escrow.get_claimable(&teammate_b, &token), 20 * U);
+    assert_eq!(t.balance(&escrow.address), 20 * U);
+    assert_eq!(escrow.get_liability(&token), 20 * U);
+
+    // The blocked teammate claims once it can receive again.
+    t.set_blocked(&teammate_b, &false);
+    assert_eq!(escrow.claim_funds(&teammate_b, &token), 20 * U);
+    assert_eq!(escrow.get_claimable(&teammate_b, &token), 0);
+    assert_eq!(t.balance(&teammate_b), 20 * U);
+    assert_eq!(escrow.get_liability(&token), 0);
+}
+
+#[test]
+fn claimable_sponsor_refund_credits_blocked_funder() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let token = env.register(blocked_token::MockBlockedToken, ());
+    let (escrow, client, freelancer) = escrow_with_token(&env, &token);
+    let t = blocked_token::MockBlockedTokenClient::new(&env, &token);
+    let sponsor = Address::generate(&env);
+    t.mint(&client, &(1_000 * U));
+    t.mint(&sponsor, &(1_000 * U));
+    let id = escrow.create_contract(&client, &freelancer, &token, &vec![&env, 100 * U]);
+    // Sponsor funds 60, client funds 40.
+    escrow.deposit_from(&id, &sponsor, &(60 * U));
+    escrow.deposit_funds(&id, &(40 * U));
+
+    // The sponsor cannot receive its refund, but the cancel still completes.
+    t.set_blocked(&sponsor, &true);
+    escrow.cancel_contract(&id);
+    assert_eq!(escrow.get_contract(&id).status, ContractStatus::Cancelled);
+
+    // The client is refunded, while the sponsor's 60 is held as a credit.
+    assert_eq!(t.balance(&client), 1_000 * U);
+    assert_eq!(t.balance(&sponsor), 940 * U);
+    assert_eq!(escrow.get_claimable(&sponsor, &token), 60 * U);
+    assert_eq!(t.balance(&escrow.address), 60 * U);
+    assert_eq!(escrow.get_liability(&token), 60 * U);
+
+    // The sponsor claims once it can receive.
+    t.set_blocked(&sponsor, &false);
+    assert_eq!(escrow.claim_funds(&sponsor, &token), 60 * U);
+    assert_eq!(escrow.get_claimable(&sponsor, &token), 0);
+    assert_eq!(t.balance(&sponsor), 1_000 * U);
+    assert_eq!(escrow.get_liability(&token), 0);
+    assert_eq!(t.balance(&escrow.address), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -9971,6 +10172,8 @@ fn withdraw_deposit_blocked_in_non_created_frozen_and_paused_states() {
 // Admin token allowlist
 // ---------------------------------------------------------------------------
 
+        | DataKey::Evidence(_)
+        | DataKey::Claimable(_, _) => {}
 #[test]
 fn allowlist_disabled_by_default_preserves_behavior() {
     let s = setup();
