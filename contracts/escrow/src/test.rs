@@ -52,9 +52,8 @@ fn setup<'a>() -> Setup<'a> {
     let freelancer = Address::generate(&env);
     let sac = env.register_stellar_asset_contract_v2(admin.clone());
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(1_000 * U));
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = TestEscrowClient(EscrowClient::new(&env, &id));
-    escrow.initialize(&admin);
     let token = TokenClient::new(&env, &sac.address());
     Setup {
         env,
@@ -91,11 +90,16 @@ fn resolve_refunding_bond(s: &Setup, id: &u64, bps: &u32) {
 }
 
 #[test]
-fn initialize_only_once() {
-    let s = setup();
-    let other = Address::generate(&s.env);
+fn constructor_sets_admin_and_rejects_initialize() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let id = env.register(Escrow, (admin.clone(),));
+    let escrow = EscrowClient::new(&env, &id);
+    assert_eq!(escrow.get_admin(), admin);
+
+    let other = Address::generate(&env);
     assert_eq!(
-        s.escrow.try_initialize(&other),
+        escrow.try_initialize(&other),
         Err(Ok(EscrowError::AlreadyInitialized))
     );
 }
@@ -1589,7 +1593,7 @@ fn test_sweep_surplus_and_direct_deposit() {
     let freelancer1 = Address::generate(&env);
     let freelancer2 = Address::generate(&env);
 
-    let contract_id = env.register(Escrow, ());
+    let contract_id = env.register(Escrow, (admin.clone(),));
     let token_id = env
         .register_stellar_asset_contract_v2(admin.clone())
         .address();
@@ -1597,9 +1601,7 @@ fn test_sweep_surplus_and_direct_deposit() {
     let token_client = token::Client::new(&env, &token_id);
     let token_admin_client = token::StellarAssetClient::new(&env, &token_id);
 
-    // Initialize contract
     let escrow_client = EscrowClient::new(&env, &contract_id);
-    escrow_client.initialize(&admin);
 
     // Mint tokens to client using admin client
     token_admin_client.mint(&client, &(1000 * U));
@@ -1665,7 +1667,7 @@ fn liability_randomized_lifecycle() {
     let client = Address::generate(&env);
     let freelancer = Address::generate(&env);
 
-    let contract_id = env.register(Escrow, ());
+    let contract_id = env.register(Escrow, (admin.clone(),));
     let token_id = env
         .register_stellar_asset_contract_v2(admin.clone())
         .address();
@@ -1674,7 +1676,6 @@ fn liability_randomized_lifecycle() {
     let token_admin_client = token::StellarAssetClient::new(&env, &token_id);
 
     let escrow_client = EscrowClient::new(&env, &contract_id);
-    escrow_client.initialize(&admin);
 
     token_admin_client.mint(&client, &(100_000 * U));
 
@@ -4426,9 +4427,8 @@ fn sponsor_client_cancel_pro_rata() {
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(1_000 * U));
     StellarAssetClient::new(&env, &sac.address()).mint(&sponsor, &(1_000 * U));
     let token = TokenClient::new(&env, &sac.address());
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
     let id = escrow.create_contract(&client, &freelancer, &token.address, &vec![&env, 100 * U]);
 
     // sponsor funds 60, client funds 40
@@ -4477,9 +4477,8 @@ fn partial_release_cancel_pro_rata() {
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(1_000 * U));
     StellarAssetClient::new(&env, &sac.address()).mint(&sponsor, &(1_000 * U));
     let token = TokenClient::new(&env, &sac.address());
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
     let milestones = vec![&env, 30 * U, 70 * U];
     let id = escrow.create_contract(&client, &freelancer, &token.address, &milestones);
     let contract_addr = escrow.address.clone();
@@ -4525,9 +4524,8 @@ fn dispute_split_pro_rata() {
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(1_000 * U));
     StellarAssetClient::new(&env, &sac.address()).mint(&sponsor, &(1_000 * U));
     let token = TokenClient::new(&env, &sac.address());
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
     let id = escrow.create_contract(&client, &freelancer, &token.address, &vec![&env, 100 * U]);
     let contract_addr = escrow.address.clone();
 
@@ -4570,9 +4568,8 @@ fn too_many_funders_rejected() {
     let sac = env.register_stellar_asset_contract_v2(admin.clone());
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(2_000 * U));
     let token = TokenClient::new(&env, &sac.address());
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
     let id = escrow.create_contract(&client, &freelancer, &token.address, &vec![&env, 2_000 * U]);
 
     // 10 funders deposit 100 each
@@ -4603,10 +4600,9 @@ fn funder_auth_enforced() {
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(1_000 * U));
     StellarAssetClient::new(&env, &sac.address()).mint(&sponsor, &(1_000 * U));
     let token = TokenClient::new(&env, &sac.address());
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
     let contract_addr = escrow.address.clone();
-    escrow.initialize(&admin);
     let id = escrow.create_contract(&client, &freelancer, &token.address, &vec![&env, 100 * U]);
 
     // sponsor (a third party) funds the escrow and is recorded as a funder
@@ -5973,9 +5969,8 @@ fn init_and_paused_events_are_versioned() {
     let env = Env::default();
     env.mock_all_auths();
     let admin = Address::generate(&env);
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
     let ev = env.events().all().last().unwrap();
     assert_eq!(ev.0, id);
     assert_eq!(ev.1.len(), 2);
@@ -7111,9 +7106,8 @@ fn escrow_with_token(env: &Env, token: &Address) -> (EscrowClient<'static>, Addr
     let admin = Address::generate(env);
     let client = Address::generate(env);
     let freelancer = Address::generate(env);
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(env, &id);
-    escrow.initialize(&admin);
     let _ = token;
     (escrow, client, freelancer)
 }
@@ -7201,9 +7195,8 @@ fn setup_admin<'a>() -> (Env, EscrowClient<'a>, Address) {
     let env = Env::default();
     env.mock_all_auths();
     let admin = Address::generate(&env);
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
     (env, escrow, admin)
 }
 
@@ -10306,10 +10299,8 @@ fn allowlist_non_admin_rejected_set_token_allowed() {
     let admin = Address::generate(&env);
     let stranger = Address::generate(&env);
     let token = Address::generate(&env);
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    env.mock_all_auths();
-    escrow.initialize(&admin);
 
     // Only mock auth for stranger, not admin.
     env.mock_auths(&[MockAuth {
@@ -10330,10 +10321,8 @@ fn allowlist_non_admin_rejected_set_allowlist_enabled() {
     let env = Env::default();
     let admin = Address::generate(&env);
     let stranger = Address::generate(&env);
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    env.mock_all_auths();
-    escrow.initialize(&admin);
 
     env.mock_auths(&[MockAuth {
         address: &stranger,
