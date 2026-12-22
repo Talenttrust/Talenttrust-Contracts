@@ -352,6 +352,8 @@ pub struct PendingPanelChange {
 
 /// Schema version carried as the first topic of every structured event.
 pub const EVENT_SCHEMA_V: u32 = 1;
+/// Schema version for v2 escrow lifecycle events (settle/top_up/early_exit).
+pub const EVENT_SCHEMA_VERSION: u32 = 2;
 
 /// `(1, "created", id)` — a new escrow was created.
 #[contracttype]
@@ -2137,6 +2139,16 @@ fn settle(
     }
 
     events::resolved(env, &c, to_freelancer, to_client, bond_recipient, bond);
+    events::publish_escrow_settled_v2(
+        env,
+        c.id,
+        &EscrowSettledV2 {
+            contract_id: c.id,
+            to_freelancer,
+            to_client,
+            status: c.status,
+        },
+    );
     Ok(())
 }
 
@@ -4863,6 +4875,16 @@ impl Escrow {
         save(&env, &c);
         env.events()
             .publish((symbol_short!("settled"), id), (to_freelancer, to_client));
+        events::publish_escrow_settled_v2(
+            &env,
+            id,
+            &EscrowSettledV2 {
+                contract_id: id,
+                to_freelancer,
+                to_client,
+                status: c.status,
+            },
+        );
         Ok(())
     }
 
@@ -6761,6 +6783,8 @@ mod events {
 }
 
 #[cfg(test)]
+pub mod events;
+use events::{EscrowSettledV2, StreamToppedUpV2, EarlyExitApprovedV2};
 mod test;
 #[cfg(test)]
 mod test_golden;
