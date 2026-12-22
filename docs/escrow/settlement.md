@@ -12,23 +12,23 @@ All funds deposited are held directly in the contract address, and payouts (rele
 
 ## Token Flow Lifecycle
 
-### 1. Initialization & Configuration
-- **Admin Setup**: The contract administrator configures the settlement token address using `bind_settlement_token(admin: Address, token: Address)` (or deprecated delegate `set_settlement_token`).
-- **Key Storage**: The token contract address is stored under the `DataKey::SettlementToken` persistent storage key with extended TTL.
+### 1. Escrow Creation & Token Selection
+- **Per-Escrow Token**: There is no contract-wide token configuration. The creator passes the settlement token address (`token: Address`) to `create_contract`, `create_contract_with_review`, `create_contract_sequential`, `create_and_fund`, or `create_stream`. The chosen address is stored on the `EscrowContract` record (`EscrowContract.token`).
+- **Optional Allowlist**: The admin can allowlist tokens with `set_token_allowed(token, allowed)` and enforce the list with `set_allowlist_enabled(true)`. When enabled, `build_escrow` rejects unlisted tokens (and the escrow contract's own address) with `EscrowError::InvalidParties`.
+- **Solvency Accounting**: Obligations are tracked per token in `DataKey::Liability(token)`. Transfers use the internal `transfer_checked` helper, which requires the contract's balance delta to equal the requested amount (`EscrowError::TransferAmountMismatch`), protecting against fee-on-transfer or misreporting tokens.
 
 ```mermaid
 sequenceDiagram
-    participant Admin
+    participant Creator
     participant EscrowContract
-    Admin->>EscrowContract: bind_settlement_token(admin, token_addr)
-    Note over EscrowContract: Persisted under DataKey::SettlementToken
+    Creator->>EscrowContract: create_contract(client, freelancer, token_addr, milestones)
+    Note over EscrowContract: Persist EscrowContract including token field
 ```
 
 ### 2. Deposit Funds
 - **Action**: Client calls `deposit_funds(contract_id, caller, amount)`.
 - **Validation**: Verifies that the caller is indeed the client and validates the amount.
-- **Token Transfer**: Pulls the specified amount of tokens from the client's wallet to the Escrow contract's address:
-  `token::Client::transfer(&client, &escrow_address, &amount)`
+- **Token Transfer**: Pulls the specified amount of the escrow's stored `token` from the client's wallet to the Escrow contract's address via `transfer_checked` (`token::Client::transfer` followed by a balance-delta check).
 - **Safety**: `client.require_auth()` ensures only the legitimate client can authorize the transfer.
 
 ```mermaid
@@ -44,8 +44,7 @@ sequenceDiagram
 ### 3. Milestone Release
 - **Action**: Authorized party (e.g. client) calls `release_milestone(contract_id, milestone_index, caller)`.
 - **Validation**: Verifies that the milestone is approved, funded, and not already released or refunded.
-- **Token Transfer**: Pushes the milestone amount from the contract address to the freelancer:
-  `token::Client::transfer(&escrow_address, &freelancer, &milestone_amount)`
+- **Token Transfer**: Pushes the milestone amount (net of the protocol fee) of the escrow's stored `token` from the contract address to the freelancer via `transfer_checked`.
 - **Error Handling**: Fails with `InsufficientEscrowBalance` if the contract does not hold enough tokens.
 
 ```mermaid
@@ -57,20 +56,21 @@ sequenceDiagram
     Note over EscrowContract: Update released_amount
 ```
 
-### 4. Milestone Refund
-- **Action**: Client or arbiter initiates a refund request using `refund_unreleased_milestones(contract_id, milestone_indices)`.
-- **Validation**: Verifies milestones are not already released/refunded.
-- **Token Transfer**: Pushes the calculated refund sum from the contract address back to the client:
-  `token::Client::transfer(&escrow_address, &client, &refund_amount)`
-- **Error Handling**: Fails with `InsufficientEscrowBalance` if the contract balance is insufficient.
+### 4. Refund and Cancellation Paths
+Unreleased funds are returned through dedicated lifecycle entrypoints rather than a single bulk refund. Each moves the escrow's stored `token` back to the funders (the client unless sponsors contributed via `deposit_from`) using `transfer_checked` and updates `refunded_amount` / `funded_amount`:
+
+- **`cancel_contract(contract_id)`** — the client cancels a `Created` or `Funded` escrow and recovers unreleased funds, except funds backing milestones the freelancer already submitted (those stay in escrow, claimable via `claim_milestone` after the review window).
+- **`reclaim_overdue(contract_id, milestone_index)`** — the client reclaims the unpaid amount of a milestone whose agreed due date passed without a submission; refunded to the funders, and the escrow closes as `Cancelled` once nothing is outstanding.
+- **`expire_unfunded(contract_id)`** — anyone may expire a still-`Created` escrow after its funding deadline; any partial deposits are refunded to their funders and the escrow becomes `Cancelled`.
+- **`withdraw_deposit(contract_id, funder, amount)`** — a funder withdraws part or all of their own deposit while the escrow is still `Created`.
 
 ```mermaid
 sequenceDiagram
     participant EscrowContract
-    participant Client
+    participant Funder
     participant SAC Token
-    EscrowContract->>SAC Token: transfer(from: escrow, to: client, amount)
-    Note over EscrowContract: Update refunded_amount
+    EscrowContract->>SAC Token: transfer_checked(from: escrow, to: funder, refund_amount)
+    Note over EscrowContract: Update refunded_amount / funded_amount and per-token Liability
 ```
 
 ### 5. Dispute Resolution

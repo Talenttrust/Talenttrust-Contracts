@@ -9,11 +9,13 @@ Cross-check source: [`contracts/escrow/src/lib.rs`](../../contracts/escrow/src/l
 
 ## One-Token-per-Escrow Assumption
 
-Each deployed escrow instance custodies **exactly one** Stellar Asset Contract (SAC)
-token. The token address is stored under `DataKey::SettlementToken` and must be bound
-before `create_contract` or any fund-moving entrypoint can execute. The bound token address
-is persisted on each contract record at creation. There is no support for multi-token
-escrows; all milestone amounts are denominated in stroops of this single token.
+Each escrow record custodies **exactly one** Stellar Asset Contract (SAC) token, and the
+token is chosen per escrow. The creator passes the `token: Address` argument to
+`create_contract`, `create_contract_with_review`, `create_contract_sequential`,
+`create_and_fund`, or `create_stream`, and the address is persisted on the escrow record
+(`EscrowContract.token`) at creation. There is no contract-wide settlement token: one
+deployed escrow contract may hold escrows in different tokens, with each escrow's
+milestone amounts denominated in stroops of that escrow's token.
 
 ## New: Claimable Payout Fallback
 
@@ -40,7 +42,7 @@ Because the credit is always covered by liability, `sweep_surplus` can never tak
 
 | Entrypoint | Source | Destination | Amount |
 |---|---|---|---|
-| `bind_settlement_token` | — | — | No transfer; records the SAC address in persistent storage. |
+| `create_contract` (and other creation entrypoints) | — | — | No transfer; persists the escrow record including the creator-chosen SAC `token` address (checked against the optional allowlist). |
 | `deposit_funds` | Client wallet | Escrow contract address | Exact `amount` argument (must equal total unfunded milestones). |
 | `release_milestone` | Escrow contract address | Freelancer wallet | `milestone.amount − protocol_fee`; fee is retained inside the escrow contract. |
 | `refund_funders` | Escrow contract address | Funders' wallets | Pro-rata share of held funds. |
@@ -50,27 +52,19 @@ Because the credit is always covered by liability, `sweep_surplus` can never tak
 | `claim_funds(recipient, token)` | Escrow contract address | Recipient wallet | Pays the recipient's outstanding claimable credit (PAUSE_RELEASE-gated); returns the amount paid, or `0` when nothing is claimable or the retry still fails. |
 | `get_claimable(recipient, token)` | — | — | Read-only: returns the outstanding claimable credit for a `(recipient, token)` pair, `0` if none. |
 
-## Token-Binding Step (`bind_settlement_token`)
+## Per-Escrow Token Selection
 
-`bind_settlement_token(admin, token)` is the **write-once** configuration step that
-records the SAC address under `DataKey::SettlementToken`.
+There is no contract-wide token-binding step. Each escrow stores the token address chosen
+by its creator:
 
-- Requires `initialize` to have been called (`NotInitialized` error otherwise).
-- Requires the caller to be the stored admin (`UnauthorizedRole` otherwise).
-- Rejects a second call when a token is already bound (`SettlementTokenAlreadyBound`).
-- **Pre-bind probe (issue #723):** Before persisting the token address, the
-  entrypoint performs a read-only probe to verify the supplied address is a live
-  SAC token contract:
-  1. Calls `token::Client::balance(env.current_contract_address())` against the
-     candidate address. If the address does not implement the SAC token
-     interface, the call panics and the bind is rejected.
-  2. Rejects `env.current_contract_address()` (the escrow contract itself) with
-     `SettlementTokenIsSelf` — binding self creates a circular custody reference.
-  3. Rejects the stored admin address with `SettlementTokenIsAdmin` — conflating
-     governance authority with the settlement token role is a privilege-separation
-     violation.
-- `set_settlement_token` is a deprecated alias retained for backward compatibility;
-  new code must call `bind_settlement_token`.
+- All creation entrypoints (`create_contract`, `create_contract_with_review`,
+  `create_contract_sequential`, `create_and_fund`, `create_stream`) take a
+  `token: Address` argument and persist it on the `EscrowContract` record.
+- When the admin has enabled the optional token allowlist, `build_escrow` rejects tokens
+  that are not allowlisted (`EscrowError::InvalidParties`). See
+  [Admin Token Allowlist](#admin-token-allowlist) below.
+- Allowlist changes only affect new escrows; existing escrows keep using their stored
+  token.
 
 ### Reentrancy Mitigation
 
@@ -81,9 +75,12 @@ is finalized *before* any `token::Client::transfer` call. A malicious token
 contract that re-enters the escrow during a transfer will observe the
 already-mutated state and cannot double-spend or front-run the operation.
 
-After binding, every fund-moving entrypoint reads this key via
-`Escrow::read_settlement_token`. If the key is absent at call time the contract panics
-with `SettlementTokenNotConfigured`.
+Every fund-moving entrypoint loads the escrow record and uses its stored `token` field.
+Transfers go through the internal `transfer_checked` helper, which verifies that the
+contract's balance delta matches the requested amount exactly and returns
+`EscrowError::TransferAmountMismatch` otherwise (protecting against fee-on-transfer,
+rebasing, or misreporting tokens). Obligations are tracked per token in
+`DataKey::Liability(token)`.
 
 ## Deposit (`deposit_funds`)
 
@@ -93,8 +90,10 @@ Client wallet ──[SAC transfer]──► Escrow contract address
 
 1. Validates `amount > 0`, contract exists, caller is the client, and contract is in
    `Created` status.
-2. Calls `token::Client::transfer(from: client, to: escrow_address, amount)` — the SAC
-   deducts from the client's on-chain balance and credits the escrow contract address.
+2. Calls `transfer_checked` with the escrow's stored `token` (`token::Client::transfer`
+   plus a balance-delta check) — the SAC deducts from the client's on-chain balance and
+   credits the escrow contract address, and the contract's liability for that token is
+   increased.
 3. Updates `contract.funded_amount += amount` and `contract.total_deposited += amount`.
 4. Transitions status to `Funded` once `funded_amount >= sum(milestones)`.
 
@@ -183,9 +182,13 @@ returns `0`.
 
 ## Get Liability (`get_liability(token)`)
 
+**Formula**: for each token, `DataKey::Liability(token)` (read via `get_liability(token)`)
+aggregates that token's obligations — held milestone balances, claimable balances, and
+protocol fee accumulations. The contract is solvent for a token when its balance of that
+token is at least that token's liability. This ensures that auditors and integrators can
+verify the contract's solvency at any time.
 Returns the per-token `DataKey::Liability(token)` counter: the total amount the contract still
 owes to live escrows and to unclaimed claimable credits.
-
 Unclaimed credits remain part of this counter — a failed payout leaves the recipient's amount
 in the liability (offset against the escrow-side debit) until `claim_funds` pays it out.
 Auditors can therefore rely on `token.balance(contract) >= get_liability(token)` at all times.
