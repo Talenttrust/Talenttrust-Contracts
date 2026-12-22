@@ -1975,6 +1975,9 @@ fn test_per_escrow_freeze_isolation_and_unfreeze() {
     // Unfreeze Escrow A and verify normal operation is restored
     s.escrow.unfreeze_escrow(&id_a);
     assert!(!s.escrow.is_frozen(&id_a));
+    s.env.as_contract(&s.escrow.address, || {
+        assert!(!s.env.storage().persistent().has(&DataKey::Frozen(id_a)));
+    });
     assert_eq!(s.escrow.try_deposit_funds(&id_a, &(300 * U)), Ok(Ok(())));
 }
 
@@ -2039,6 +2042,25 @@ fn test_freeze_error_conditions() {
     assert_eq!(
         s.escrow.try_freeze_escrow(&id, &symbol_short!("again")),
         Err(Ok(EscrowError::EscrowFrozen))
+    );
+
+    // Compacted escrows return EscrowCompacted for both freeze and unfreeze
+    let compacted_id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.cancel_contract(&compacted_id);
+    s.escrow.compact_escrow(&compacted_id);
+    assert_eq!(
+        s.escrow
+            .try_freeze_escrow(&compacted_id, &symbol_short!("late")),
+        Err(Ok(EscrowError::EscrowCompacted))
+    );
+    assert_eq!(
+        s.escrow.try_unfreeze_escrow(&compacted_id),
+        Err(Ok(EscrowError::EscrowCompacted))
     );
 }
 
