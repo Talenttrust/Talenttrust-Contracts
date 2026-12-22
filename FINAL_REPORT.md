@@ -44,11 +44,11 @@
 
 ### #1779 — Milestone-scoped disputes ✅
 - **DataKey::MilestoneDispute(id, index)** appended to types.rs (preserves serialization order)
-- **`try_open_milestone_dispute(env, id, index, caller)`**:
+- **`open_milestone_dispute(env, id, index, caller)`**:
   - Validates escrow/milestone, posts bond scaled to milestone remaining amount
   - Records dispute state; preserves escrow-wide funded status
   - Emits `milestone_dispute` event
-- **`try_resolve_milestone_dispute(env, caller, id, index, freelancer_bps)`**:
+- **`resolve_milestone_dispute(env, caller, id, index, freelancer_bps, bond_to_opener)`**:
   - Restricts to Resolver role
   - Splits disputed milestone's remaining amount per bps
   - Settles bond (opener wins if bps >= 5,000, else counterparty)
