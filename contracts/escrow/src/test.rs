@@ -6485,6 +6485,31 @@ fn deliver_recorded_and_overwritable_until_release() {
 }
 
 #[test]
+fn deliver_rejects_reclaimed_milestone() {
+    let s = setup();
+    let id = due_fixture(&s);
+    s.escrow.deposit_funds(&id, &(300 * U));
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+
+    assert_eq!(
+        s.escrow.try_deliver(&id, &0, &hash32(&s.env, 1)),
+        Err(Ok(EscrowError::MilestoneAlreadyReleased))
+    );
+}
+
+#[test]
+fn deliver_rejects_stream_escrow() {
+    let s = setup();
+    let id = funded_stream_escrow(&s);
+
+    assert_eq!(
+        s.escrow.try_deliver(&id, &0, &hash32(&s.env, 1)),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
 fn client_cannot_deliver_and_freelancer_cannot_set_terms() {
     let s = setup();
     let id = two_milestone_escrow(&s);

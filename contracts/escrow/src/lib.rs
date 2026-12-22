@@ -5647,6 +5647,9 @@ Ok(())
         index: u32,
         delivery_hash: BytesN<32>,
     ) -> Result<(), EscrowError> {
+        if is_stream(&env, id) {
+            return Err(EscrowError::InvalidStatus);
+        }
         let c = load_call(&env, id, PAUSE_RELEASE)?;
         c.freelancer.require_auth();
         if !matches!(
@@ -5655,6 +5658,7 @@ Ok(())
         ) {
             return Err(EscrowError::InvalidStatus);
         }
+        if m.released || is_reclaimed(&env, id, index) {
         milestone_guard(&env, &c, id, index)?;
         let key = DataKey::Delivery(id, index);
         put(&env, &key, &delivery_hash);
