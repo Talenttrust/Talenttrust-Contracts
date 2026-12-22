@@ -9480,7 +9480,8 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::AllowlistEnabled
         | DataKey::OpenCount(_)
         | DataKey::MaxOpenEscrows
-        | DataKey::Evidence(_) => {}
+        | DataKey::Evidence(_)
+        | DataKey::PartyChange(_) => {}
     }
 }
 
@@ -9495,6 +9496,7 @@ fn golden_datakey_xdr_vectors() {
     let con = Address::from_str(&env, GOLDEN_FREELANCER_STR);
 
     let vectors: std::vec::Vec<(&str, DataKey, &str)> = std::vec![
+        ("DataKey::PartyChange", DataKey::PartyChange(1), "AAAAEAAAAAEAAAACAAAADwAAAAtQYXJ0eUNoYW5nZQAAAAAFAAAAAAAAAAE="),
         ("DataKey::Admin", DataKey::Admin, "AAAAEAAAAAEAAAABAAAADwAAAAVBZG1pbgAAAA=="),
         ("DataKey::Paused", DataKey::Paused, "AAAAEAAAAAEAAAABAAAADwAAAAZQYXVzZWQAAA=="),
         ("DataKey::NextId", DataKey::NextId, "AAAAEAAAAAEAAAABAAAADwAAAAZOZXh0SWQAAA=="),
@@ -11355,4 +11357,271 @@ fn stream_withdraw_and_stop_rejected_while_disputed() {
         s.escrow.get_liability(&s.token.address),
         amount + dispute_bond(amount)
     );
+}
+
+
+fn party_change_escrow(s: &Setup) -> u64 {
+    s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    )
+}
+
+#[test]
+fn party_change_client_moves_count_and_merges_refund_contributions() {
+    let s = setup();
+    let id = party_change_escrow(&s);
+    let nominee = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&nominee, &(30 * U));
+    s.escrow.deposit_funds(&id, &(40 * U));
+    s.escrow.deposit_from(&id, &nominee, &(30 * U));
+    s.escrow.propose_party_change(&id, &s.client, &nominee);
+    assert_eq!(s.escrow.get_contract(&id).client, s.client);
+    s.escrow.accept_party_change(&id);
+    assert_eq!(s.escrow.get_contract(&id).client, nominee);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    assert_eq!(s.escrow.get_open_escrows(&nominee), 1);
+    assert_eq!(
+        s.escrow.get_client_escrows(&nominee, &0, &50),
+        vec![&s.env, id]
+    );
+    // Existing indexes are append-only history, not authorization grants.
+    assert_eq!(
+        s.escrow.get_client_escrows(&s.client, &0, &50),
+        vec![&s.env, id]
+    );
+    assert_eq!(
+        s.escrow
+            .try_propose_party_change(&id, &s.client, &Address::generate(&s.env)),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(s.escrow.get_pending_party_change(&id), None);
+    s.escrow.cancel_contract(&id);
+    assert_eq!(s.token.balance(&nominee), 70 * U);
+    assert_eq!(s.token.balance(&s.client), 960 * U);
+    assert_eq!(s.escrow.get_open_escrows(&nominee), 0);
+}
+
+#[test]
+fn party_change_freelancer_can_act_old_party_cannot() {
+    let s = setup();
+    let id = party_change_escrow(&s);
+    let nominee = Address::generate(&s.env);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.propose_party_change(&id, &s.freelancer, &nominee);
+    s.escrow.accept_party_change(&id);
+    assert_eq!(
+        s.escrow.get_freelancer_escrows(&nominee, &0, &50),
+        vec![&s.env, id]
+    );
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(
+        s.escrow.try_open_dispute(&id, &s.freelancer),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    s.escrow.submit_milestone(&id, &0);
+    s.escrow.release_milestone(&id, &0);
+    assert_eq!(s.token.balance(&nominee), 100 * U);
+    assert_eq!(s.token.balance(&s.freelancer), 0);
+}
+
+#[test]
+fn party_change_cancel_repropose_and_counterparty_protection() {
+    let s = setup();
+    let id = party_change_escrow(&s);
+    let first = Address::generate(&s.env);
+    let second = Address::generate(&s.env);
+    s.escrow.propose_party_change(&id, &s.client, &first);
+    assert_eq!(
+        s.escrow.try_cancel_party_change(&id, &s.freelancer),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        s.escrow
+            .try_propose_party_change(&id, &s.freelancer, &second),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    s.escrow.propose_party_change(&id, &s.client, &second);
+    assert_eq!(
+        s.escrow.get_pending_party_change(&id).unwrap().new_address,
+        second
+    );
+    s.escrow.cancel_party_change(&id, &s.client);
+    assert_eq!(
+        s.escrow.try_accept_party_change(&id),
+        Err(Ok(EscrowError::ChangeOrderNotFound))
+    );
+    s.escrow.propose_party_change(&id, &s.client, &first);
+    s.escrow.accept_party_change(&id);
+}
+
+#[test]
+fn party_change_invalid_targets_and_acceptance_revalidation() {
+    let s = setup();
+    let id = party_change_escrow(&s);
+    for target in [
+        s.client.clone(),
+        s.freelancer.clone(),
+        s.escrow.address.clone(),
+    ] {
+        assert_eq!(
+            s.escrow.try_propose_party_change(&id, &s.client, &target),
+            Err(Ok(EscrowError::InvalidParties))
+        );
+    }
+    assert_eq!(
+        s.escrow.try_propose_party_change(&id, &s.client, &s.admin),
+        Err(Ok(EscrowError::AdminCannotBeParty))
+    );
+    let nominee = Address::generate(&s.env);
+    s.escrow.propose_party_change(&id, &s.client, &nominee);
+    s.escrow.propose_admin(&nominee);
+    s.escrow.accept_admin();
+    assert_eq!(
+        s.escrow.try_accept_party_change(&id),
+        Err(Ok(EscrowError::AdminCannotBeParty))
+    );
+}
+
+#[test]
+fn party_change_dispute_freeze_pause_block_all_mutations() {
+    let s = setup();
+    let id = party_change_escrow(&s);
+    let nominee = Address::generate(&s.env);
+    s.escrow.propose_party_change(&id, &s.client, &nominee);
+    s.escrow.set_pause_flags(&s.admin, &PAUSE_CREATE);
+    assert_eq!(
+        s.escrow.try_propose_party_change(&id, &s.client, &nominee),
+        Err(Ok(EscrowError::Paused))
+    );
+    assert_eq!(
+        s.escrow.try_accept_party_change(&id),
+        Err(Ok(EscrowError::Paused))
+    );
+    assert_eq!(
+        s.escrow.try_cancel_party_change(&id, &s.client),
+        Err(Ok(EscrowError::Paused))
+    );
+    s.escrow.set_pause_flags(&s.admin, &0);
+    s.escrow.freeze_escrow(&id, &symbol_short!("freeze"));
+    assert_eq!(
+        s.escrow.try_propose_party_change(&id, &s.client, &nominee),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+    assert_eq!(
+        s.escrow.try_accept_party_change(&id),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+    assert_eq!(
+        s.escrow.try_cancel_party_change(&id, &s.client),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+    s.escrow.unfreeze_escrow(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+    assert_eq!(
+        s.escrow.try_propose_party_change(&id, &s.client, &nominee),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_accept_party_change(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_cancel_party_change(&id, &s.client),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert!(s.escrow.get_pending_party_change(&id).is_some());
+}
+
+#[test]
+fn party_change_open_cap_and_terminal_count() {
+    let s = setup();
+    let id = party_change_escrow(&s);
+    let nominee = Address::generate(&s.env);
+    let other =
+        s.escrow
+            .create_contract(&nominee, &s.freelancer, &s.token.address, &vec![&s.env, U]);
+    s.escrow.set_max_open_escrows(&1);
+    s.escrow.propose_party_change(&id, &s.client, &nominee);
+    assert_eq!(
+        s.escrow.try_accept_party_change(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(s.escrow.get_contract(&id).client, s.client);
+    s.escrow.cancel_contract(&other);
+    s.escrow.cancel_contract(&id);
+    s.escrow.accept_party_change(&id);
+    assert_eq!(s.escrow.get_open_escrows(&nominee), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+}
+
+#[test]
+fn party_change_requires_current_and_nominee_signatures() {
+    let s = setup();
+    let id = party_change_escrow(&s);
+    let nominee = Address::generate(&s.env);
+    s.env.set_auths(&[]);
+    assert!(s
+        .escrow
+        .try_propose_party_change(&id, &s.client, &nominee)
+        .is_err());
+    s.escrow
+        .mock_auths(&[MockAuth {
+            address: &s.client,
+            invoke: &MockAuthInvoke {
+                contract: &s.escrow.address,
+                fn_name: "propose_party_change",
+                args: (id, s.client.clone(), nominee.clone()).into_val(&s.env),
+                sub_invokes: &[],
+            },
+        }])
+        .propose_party_change(&id, &s.client, &nominee);
+    s.env.set_auths(&[]);
+    assert!(s.escrow.try_accept_party_change(&id).is_err());
+    assert!(s.escrow.try_cancel_party_change(&id, &s.client).is_err());
+    s.escrow
+        .mock_auths(&[MockAuth {
+            address: &nominee,
+            invoke: &MockAuthInvoke {
+                contract: &s.escrow.address,
+                fn_name: "accept_party_change",
+                args: (id,).into_val(&s.env),
+                sub_invokes: &[],
+            },
+        }])
+        .accept_party_change(&id);
+    assert_eq!(s.escrow.get_contract(&id).client, nominee);
+}
+
+#[test]
+fn party_change_ttl_compaction_and_versioned_event() {
+    use soroban_sdk::testutils::storage::Persistent;
+    let s = setup();
+    let id = party_change_escrow(&s);
+    let nominee = Address::generate(&s.env);
+    s.escrow.propose_party_change(&id, &s.client, &nominee);
+    let event = s.env.events().all().last().unwrap();
+    assert_eq!(
+        event.1,
+        (EVENT_SCHEMA_V, symbol_short!("party_p"), id).into_val(&s.env)
+    );
+    s.escrow.cancel_contract(&id);
+    s.env
+        .ledger()
+        .with_mut(|l| l.sequence_number += PERSISTENT_TTL_EXTEND - PERSISTENT_TTL_THRESHOLD + 1);
+    s.escrow.extend_escrow_ttl(&id);
+    s.env.as_contract(&s.escrow.address, || {
+        assert!(
+            s.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::PartyChange(id))
+                >= PERSISTENT_TTL_THRESHOLD
+        );
+    });
+    s.escrow.compact_escrow(&id);
+    assert_eq!(s.escrow.get_pending_party_change(&id), None);
 }

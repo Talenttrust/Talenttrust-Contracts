@@ -248,6 +248,14 @@ pub struct EscrowContract {
     pub reputation_issued: bool,
 }
 
+/// A role handover authorized by the current party and awaiting its nominee.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PartyChange {
+    pub current: Address,
+    pub new_address: Address,
+}
+
 /// Read-only view of an escrow's status and derived balances.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -644,6 +652,7 @@ enum DataKey {
     MaxOpenEscrows,
     /// Dispute evidence `(submitter, hash, submitted_at)` in submission order.
     Evidence(u64),
+    PartyChange(u64),
 }
 
 #[contract]
@@ -1984,8 +1993,147 @@ pub fn check_invariants(c: &EscrowContract) {
     }
 }
 
+fn validate_party_change(
+    env: &Env,
+    c: &EscrowContract,
+    current: &Address,
+    new_address: &Address,
+) -> Result<(), EscrowError> {
+    if current != &c.client && current != &c.freelancer {
+        return Err(EscrowError::Unauthorized);
+    }
+    require_not_paused(env, PAUSE_CREATE)?;
+    require_not_frozen(env, c.id)?;
+    if c.status == ContractStatus::Disputed {
+        return Err(EscrowError::InvalidStatus);
+    }
+    if new_address == &admin(env)? {
+        return Err(EscrowError::AdminCannotBeParty);
+    }
+    if new_address == &env.current_contract_address()
+        || new_address == &c.client
+        || new_address == &c.freelancer
+    {
+        return Err(EscrowError::InvalidParties);
+    }
+    Ok(())
+}
+
 #[contractimpl]
 impl Escrow {
+    /// Nominate a replacement for one party. A party may replace its own
+    /// nomination; it cannot overwrite the counterparty's pending handover.
+    pub fn propose_party_change(
+        env: Env,
+        id: u64,
+        current: Address,
+        new_address: Address,
+    ) -> Result<(), EscrowError> {
+        current.require_auth();
+        let c = load(&env, id)?;
+        validate_party_change(&env, &c, &current, &new_address)?;
+        let key = DataKey::PartyChange(id);
+        if let Some(pending) = env.storage().persistent().get::<_, PartyChange>(&key) {
+            if pending.current != current {
+                return Err(EscrowError::Unauthorized);
+            }
+        }
+        let pending = PartyChange {
+            current,
+            new_address,
+        };
+        env.storage().persistent().set(&key, &pending);
+        extend_if_present(&env, &key);
+        bump_instance(&env);
+        env.events()
+            .publish((EVENT_SCHEMA_V, symbol_short!("party_p"), id), pending);
+        Ok(())
+    }
+
+    /// The nominee accepts the role and any refund contribution of the old
+    /// party. No token transfer occurs during the handover.
+    pub fn accept_party_change(env: Env, id: u64) -> Result<(), EscrowError> {
+        let key = DataKey::PartyChange(id);
+        let pending: PartyChange = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::ChangeOrderNotFound)?;
+        pending.new_address.require_auth();
+        let mut c = load(&env, id)?;
+        validate_party_change(&env, &c, &pending.current, &pending.new_address)?;
+        let is_client = c.client == pending.current;
+        if is_client {
+            if matches!(c.status, ContractStatus::Created | ContractStatus::Funded) {
+                require_open_escrow_slot(&env, &pending.new_address)?;
+                bump_open_escrows(&env, &pending.new_address)?;
+                drop_open_escrows(&env, &pending.current);
+            }
+            c.client = pending.new_address.clone();
+        } else {
+            c.freelancer = pending.new_address.clone();
+        }
+        append_party_index(&env, &pending.new_address, id, is_client)?;
+        let funders_key = DataKey::Funders(id);
+        if let Some(mut funders) = env
+            .storage()
+            .persistent()
+            .get::<_, Map<Address, i128>>(&funders_key)
+        {
+            if let Some(amount) = funders.get(pending.current.clone()) {
+                let combined = funders
+                    .get(pending.new_address.clone())
+                    .unwrap_or(0)
+                    .checked_add(amount)
+                    .ok_or(EscrowError::ArithmeticOverflow)?;
+                funders.remove(pending.current.clone());
+                funders.set(pending.new_address.clone(), combined);
+                env.storage().persistent().set(&funders_key, &funders);
+                extend_if_present(&env, &funders_key);
+            }
+        }
+        // Proposals signed by a former party must not remain actionable.
+        env.storage().persistent().remove(&DataKey::Settlement(id));
+        env.storage().persistent().remove(&DataKey::Amendment(id));
+        env.storage().persistent().remove(&DataKey::ChangeOrder(id));
+        save(&env, &c);
+        env.storage().persistent().remove(&key);
+        env.events()
+            .publish((EVENT_SCHEMA_V, symbol_short!("party_a"), id), pending);
+        Ok(())
+    }
+
+    pub fn cancel_party_change(env: Env, id: u64, current: Address) -> Result<(), EscrowError> {
+        current.require_auth();
+        let c = load(&env, id)?;
+        require_not_paused(&env, PAUSE_CREATE)?;
+        require_not_frozen(&env, id)?;
+        if c.status == ContractStatus::Disputed {
+            return Err(EscrowError::InvalidStatus);
+        }
+        if current != c.client && current != c.freelancer {
+            return Err(EscrowError::Unauthorized);
+        }
+        let key = DataKey::PartyChange(id);
+        let pending: PartyChange = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::ChangeOrderNotFound)?;
+        if pending.current != current {
+            return Err(EscrowError::Unauthorized);
+        }
+        env.storage().persistent().remove(&key);
+        bump_instance(&env);
+        env.events()
+            .publish((EVENT_SCHEMA_V, symbol_short!("party_c"), id), pending);
+        Ok(())
+    }
+
+    pub fn get_pending_party_change(env: Env, id: u64) -> Option<PartyChange> {
+        env.storage().persistent().get(&DataKey::PartyChange(id))
+    }
+
     /// One-time setup. Sets the admin that controls pausing and dispute resolution.
     pub fn initialize(env: Env, admin: Address) -> Result<(), EscrowError> {
         if env.storage().instance().has(&DataKey::Admin) {
@@ -4406,6 +4554,7 @@ impl Escrow {
             DataKey::DisputeOpenedAt(id),
             DataKey::MilestoneDue(id),
             DataKey::Evidence(id),
+            DataKey::PartyChange(id),
             DataKey::ReviewWindow(id),
             DataKey::EscrowFee(id),
             DataKey::Bonus(id),
@@ -4890,6 +5039,7 @@ impl Escrow {
             DataKey::MilestoneDue(id),
             DataKey::DisputeOpenedAt(id),
             DataKey::Evidence(id),
+            DataKey::PartyChange(id),
         ];
         for key in side_keys.iter() {
             env.storage().persistent().remove(key);
