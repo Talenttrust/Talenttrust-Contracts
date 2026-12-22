@@ -782,6 +782,21 @@ pub struct PanelVoteTallyEvent {
     pub freelancer_bps: u32,
 }
 
+/// `(1, "arb_prop", id)` — the client proposed an arbiter for a specific escrow.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArbiterProposedEvent {
+    pub arbiter: Address,
+    pub proposed_by: Address,
+}
+
+/// `(1, "arb_set", id)` — the freelancer accepted the arbiter proposal; arbiter is now active.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArbiterSetEvent {
+    pub arbiter: Address,
+}
+
 /// A pending two-party mutual settlement proposal.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -961,6 +976,10 @@ enum DataKey {
     MilestoneDueAck(u64),
     /// Cursor `(next_start, open_so_far)` for an in-progress open-count backfill.
     OpenCountBackfill(Address),
+    /// Confirmed per-escrow arbiter address (set once both parties consent).
+    Arbiter(u64),
+    /// Pending arbiter proposal made by the client but not yet accepted.
+    PendingArbiter(u64),
 }
 
 #[contract]
@@ -4046,11 +4065,99 @@ impl Escrow {
         Ok(())
     }
 
+    /// Client proposes a trusted arbiter for this escrow. The arbiter must be
+    /// neither party, not the admin, and not the contract address. Only allowed
+    /// while the escrow is `Created` with nothing deposited (same window as
+    /// `set_terms`). Replaces any pending proposal. The arbiter does not take
+    /// effect until the freelancer calls `accept_arbiter`.
+    ///
+    /// Emits `(1, "arb_prop", id) -> ArbiterProposedEvent { arbiter, proposed_by }`.
+    pub fn propose_arbiter(env: Env, id: u64, arbiter: Address) -> Result<(), EscrowError> {
+        require_not_paused(&env, PAUSE_CREATE)?;
+        let c = load(&env, id)?;
+        require_not_frozen(&env, id)?;
+        c.client.require_auth();
+        if c.status != ContractStatus::Created || c.funded_amount != 0 {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let admin_addr = admin(&env)?;
+        let this = env.current_contract_address();
+        // Reject the contract address, either party and the admin as arbiter.
+        if arbiter == this
+            || arbiter == c.client
+            || arbiter == c.freelancer
+            || arbiter == admin_addr
+        {
+            return Err(EscrowError::InvalidParties);
+        }
+        let key = DataKey::PendingArbiter(id);
+        env.storage().persistent().set(&key, &arbiter);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        env.events().publish(
+            (EVENT_SCHEMA_V, symbol_short!("arb_prop"), id),
+            ArbiterProposedEvent {
+                arbiter,
+                proposed_by: c.client.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Freelancer accepts the pending arbiter proposal. Once accepted, the
+    /// arbiter address is stored under `DataKey::Arbiter(id)` and becomes
+    /// the **only** account able to call `resolve_dispute` for this escrow;
+    /// `vote_resolution` is rejected for it. Only allowed while the escrow is
+    /// `Created` with nothing deposited.
+    ///
+    /// Emits `(1, "arb_set", id) -> ArbiterSetEvent { arbiter }`.
+    pub fn accept_arbiter(env: Env, id: u64) -> Result<(), EscrowError> {
+        require_not_paused(&env, PAUSE_CREATE)?;
+        let c = load(&env, id)?;
+        require_not_frozen(&env, id)?;
+        c.freelancer.require_auth();
+        if c.status != ContractStatus::Created || c.funded_amount != 0 {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let pending_key = DataKey::PendingArbiter(id);
+        let arbiter: Address = env
+            .storage()
+            .persistent()
+            .get(&pending_key)
+            .ok_or(EscrowError::ChangeOrderNotFound)?;
+        env.storage().persistent().remove(&pending_key);
+        let arbiter_key = DataKey::Arbiter(id);
+        env.storage().persistent().set(&arbiter_key, &arbiter);
+        env.storage()
+            .persistent()
+            .extend_ttl(&arbiter_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        env.events().publish(
+            (EVENT_SCHEMA_V, symbol_short!("arb_set"), id),
+            ArbiterSetEvent {
+                arbiter,
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns the confirmed per-escrow arbiter for `id`, or `None` if no
+    /// arbiter has been appointed (i.e. the proposal was never accepted).
+    pub fn get_arbiter(env: Env, id: u64) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::Arbiter(id))
+    }
+
     /// Resolves a dispute (caller must be the admin or hold the `Resolver` role and
     /// must not be a party to the escrow), paying `freelancer_bps` (0..=10000) of the escrowed
     /// balance to the freelancer and refunding the rest to the client. The
     /// dispute bond is settled separately: it returns to the opener when
     /// `bond_to_opener` is true, otherwise it goes to the counterparty.
+    ///
+    /// **Per-escrow arbiter:** when both parties agreed on an arbiter via
+    /// `propose_arbiter` / `accept_arbiter`, the named arbiter is the **only**
+    /// account that may call `resolve_dispute` for that escrow. Admin and
+    /// Resolver accounts receive `Unauthorized`; the `PanelRequired` check is
+    /// skipped for the arbiter so high-value escrows can still be settled.
     ///
     /// Outcomes:
     /// If freelancer_bps >= DISPUTE_WIN_THRESHOLD_BPS (5_000 bps, or 50%),
@@ -4058,7 +4165,8 @@ impl Escrow {
     /// Otherwise, freelancer gets a loss and client gets a win.
     /// Note: this operation remains allowed even when the escrow is frozen.
     /// Escrows at or above `PANEL_THRESHOLD_AMOUNT` must be settled by the
-    /// arbiter panel instead and return `PanelRequired`.
+    /// arbiter panel instead and return `PanelRequired` — unless a per-escrow
+    /// arbiter has been appointed.
     pub fn resolve_dispute(
         env: Env,
         caller: Address,
@@ -4067,9 +4175,6 @@ impl Escrow {
         bond_to_opener: bool,
     ) -> Result<(), EscrowError> {
         caller.require_auth();
-        if !holds_role(&env, Role::Resolver, &caller) {
-            return Err(EscrowError::Unauthorized);
-        }
         let c = load(&env, id)?;
         if c.status != ContractStatus::Disputed {
             return Err(EscrowError::InvalidStatus);
@@ -4077,11 +4182,28 @@ impl Escrow {
         if caller == c.client || caller == c.freelancer {
             return Err(EscrowError::Unauthorized);
         }
-        if c.total_amount >= PANEL_THRESHOLD_AMOUNT {
-            return Err(EscrowError::PanelRequired);
-        }
         if freelancer_bps as i128 > BPS_DENOMINATOR {
             return Err(EscrowError::InvalidSplit);
+        }
+        // Check whether this escrow has a per-escrow arbiter.
+        let per_escrow_arbiter: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Arbiter(id));
+        if let Some(ref arbiter) = per_escrow_arbiter {
+            // A named arbiter is active: only that address may resolve.
+            // Admin and Resolver are locked out; PanelRequired is skipped.
+            if caller != *arbiter {
+                return Err(EscrowError::Unauthorized);
+            }
+        } else {
+            // No per-escrow arbiter: apply the normal resolver/admin + panel check.
+            if !holds_role(&env, Role::Resolver, &caller) {
+                return Err(EscrowError::Unauthorized);
+            }
+            if c.total_amount >= PANEL_THRESHOLD_AMOUNT {
+                return Err(EscrowError::PanelRequired);
+            }
         }
         settle(&env, c, freelancer_bps, Some(bond_to_opener), true)
     }
@@ -4195,6 +4317,10 @@ impl Escrow {
     /// Parties to the escrow may not vote. Once `threshold` current members
     /// have voted for the same split, the escrow settles immediately, votes
     /// are cleared, and ("resolved", id) plus one ("vote", id) per counted
+    ///
+    /// **Per-escrow arbiter:** `vote_resolution` is rejected (`Unauthorized`)
+    /// for any escrow that has an active per-escrow arbiter — those escrows must
+    /// be settled by the named arbiter via `resolve_dispute`.
     /// vote are emitted. Deliberately works while the contract is paused and
     /// while the escrow is frozen, mirroring `resolve_dispute`: neither a pause
     /// nor a freeze may strand a high-value disputed escrow.
@@ -4215,6 +4341,10 @@ impl Escrow {
         }
         if freelancer_bps as i128 > BPS_DENOMINATOR {
             return Err(EscrowError::InvalidSplit);
+        }
+        // Per-escrow arbiter: panel voting is not available for this escrow.
+        if env.storage().persistent().has(&DataKey::Arbiter(id)) {
+            return Err(EscrowError::Unauthorized);
         }
         let panel: Panel = env
             .storage()
@@ -5499,6 +5629,8 @@ impl Escrow {
             DataKey::AmendNonce(id),
             DataKey::AcceptanceRequired(id),
             DataKey::Accepted(id),
+            DataKey::Arbiter(id),
+            DataKey::PendingArbiter(id),
         ];
         for key in keys.iter() {
             extend_if_present(env, key);
@@ -6052,6 +6184,8 @@ impl Escrow {
             DataKey::MilestoneDueAck(id),
             DataKey::DisputeOpenedAt(id),
             DataKey::Evidence(id),
+            DataKey::Arbiter(id),
+            DataKey::PendingArbiter(id),
         ];
         for key in side_keys.iter() {
             env.storage().persistent().remove(key);
