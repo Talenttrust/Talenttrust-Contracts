@@ -903,6 +903,11 @@ enum DataKey {
     PendingAdmin,
     /// Ledger timestamp at which the current continuous pause began.
     PausedAt,
+    /// Accumulated paused seconds across all pause cycles. Reset only after the
+    /// contract stays fully unpaused for EMERGENCY_EXIT_DELAY_SECS.
+    AccumulatedPausedSecs,
+    /// Ledger timestamp at which the contract most recently became fully unpaused.
+    UnpausedAt,
     Resigned(u64),
     Settlement(u64),
     PauseFlags,
@@ -1039,18 +1044,73 @@ fn pause_flags(env: &Env) -> u32 {
     }
 }
 
-/// Stores the pause bitmask (and the legacy boolean), starting the
-/// emergency-exit clock on unpaused -> paused and clearing it on full unpause.
+/// Stores the pause bitmask (and the legacy boolean), tracking accumulated
+/// paused seconds for the emergency-exit clock.
+///
+/// - On pause (transition unpaused -> paused): records PausedAt, keeps
+///   AccumulatedPausedSecs unchanged.
+/// - On unpause (paused -> unpaused): adds the elapsed time since PausedAt to
+///   AccumulatedPausedSecs, records UnpausedAt. If the contract has been fully
+///   unpaused for >= EMERGENCY_EXIT_DELAY_SECS, the accumulator resets to 0.
 fn write_pause_flags(env: &Env, flags: u32) {
     let was_paused = pause_flags(env) != 0;
     env.storage().instance().set(&DataKey::PauseFlags, &flags);
     env.storage().instance().set(&DataKey::Paused, &(flags != 0));
     if flags != 0 && !was_paused {
+        // Transition: unpaused -> paused. Record the start of a new pause cycle.
         env.storage()
             .instance()
             .set(&DataKey::PausedAt, &env.ledger().timestamp());
+        // Keep AccumulatedPausedSecs unchanged; the elapsed time from the
+        // previous pause cycle was already added on the last unpause.
     } else if flags == 0 {
-        env.storage().instance().remove(&DataKey::PausedAt);
+        // Transition: paused -> unpaused. Accumulate the elapsed time.
+        let paused_at: Option<u64> = env.storage().instance().get(&DataKey::PausedAt);
+        if let Some(at) = paused_at {
+            let elapsed = env.ledger().timestamp().checked_sub(at);
+            let accumulated: u64 = env
+                .storage()
+                .instance()
+                .get::<_, u64>(&DataKey::AccumulatedPausedSecs)
+                .unwrap_or(0);
+            let new_accumulated = elapsed
+                .checked_add(accumulated)
+                .ok_or_else(|| {
+                    // Arithmetic overflow - this should not happen in practice
+                    // since elapsed < EMERGENCY_EXIT_DELAY_SECS and accumulated
+                    // is already bounded, but we guard against it anyway.
+                    escrow_contract::EscrowError::ArithmeticOverflow
+                })
+                .unwrap();
+            env.storage()
+                .instance()
+                .set(&DataKey::AccumulatedPausedSecs, &new_accumulated);
+        }
+        // Record when the contract became fully unpaused.
+        env.storage()
+            .instance()
+            .set(&DataKey::UnpausedAt, &env.ledger().timestamp());
+
+        // If the contract has been fully unpaused for the cooldown period,
+        // reset the accumulated pause clock so emergency_withdraw becomes
+        // available again.
+        let cooldown_met: bool = env
+            .storage()
+            .instance()
+            .get::<_, u64>(&DataKey::UnpausedAt)
+            .map(|unpaused_at| {
+                let now = env.ledger().timestamp();
+                now >= unpaused_at
+                    .checked_add(EMERGENCY_EXIT_DELAY_SECS)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(false);
+        if cooldown_met {
+            env.storage()
+                .instance()
+                .remove(&DataKey::AccumulatedPausedSecs);
+            env.storage().instance().remove(&DataKey::UnpausedAt);
+        }
     }
 }
 
@@ -2751,9 +2811,18 @@ impl Escrow {
         env.storage().instance().get(&DataKey::PausedAt)
     }
 
-    /// Emergency exit after a prolonged pause: once the contract has been
-    /// paused continuously for `EMERGENCY_EXIT_DELAY_SECS`, the client or the
-    /// freelancer can unwind a `Created` / `Funded` / `Disputed` escrow at its
+    /// Emergency exit after a prolonged pause: once the accumulated paused time
+    /// (across all pause cycles) plus the current pause span reaches
+    /// `EMERGENCY_EXIT_DELAY_SECS`, the client or the freelancer can unwind a
+    /// `Created` / `Funded` / `Disputed` escrow at its last agreed state.
+    /// Unreleased funds return to the client (pro-rata to funders), except funds
+    /// backing milestones the freelancer already submitted, which go to the
+    /// freelancer; a `Disputed` escrow is split 50/50 with the rounding remainder
+    /// to the client, and any dispute bond returns to its opener. The escrow ends
+    /// `Cancelled`. Deliberately works while paused (and while frozen): it is the
+    /// guaranteed way out. The admin can toggle the pause, but short unpauses do
+    /// not reset the clock — only a full cooldown period of being fully unpaused
+    /// does. Emits `("emerg", id) -> (to_client, to_freelancer)`.
     /// last agreed state, or collect committed funds still held in a `Cancelled`
     /// escrow (`funded_amount > released_amount`). Unreleased funds return to
     /// the client (pro-rata to funders), except funds backing milestones the
@@ -2764,23 +2833,35 @@ impl Escrow {
     /// original close state without decrementing `OpenCount` again. Deliberately
     /// works while paused (and while frozen): it is the guaranteed way out. Note
     /// the admin can delay it by toggling the pause, which restarts the clock.
-    /// Emits `("emerg", id) -> (to_client, to_freelancer)`.
     pub fn emergency_withdraw(env: Env, id: u64, caller: Address) -> Result<(), EscrowError> {
         caller.require_auth();
         let mut c = load(&env, id)?;
         if caller != c.client && caller != c.freelancer {
             return Err(EscrowError::Unauthorized);
         }
-        let paused_at: Option<u64> = env.storage().instance().get(&DataKey::PausedAt);
-        let available = match paused_at {
-            Some(at) if Self::is_paused(env.clone()) => {
-                let unlock = at
-                    .checked_add(EMERGENCY_EXIT_DELAY_SECS)
-                    .ok_or(EscrowError::ArithmeticOverflow)?;
-                env.ledger().timestamp() >= unlock
-            }
-            _ => false,
+        let now = env.ledger().timestamp();
+        // Get the accumulated paused seconds across all pause cycles.
+        let accumulated: u64 = env
+            .storage()
+            .instance()
+            .get::<_, u64>(&DataKey::AccumulatedPausedSecs)
+            .unwrap_or(0);
+        // Get the current pause span: if currently paused, how long since PausedAt;
+        // otherwise 0.
+        let current_pause_span: u64 = if Self::is_paused(env.clone()) {
+            let paused_at: Option<u64> = env.storage().instance().get(&DataKey::PausedAt);
+            paused_at
+                .map(|at| now.checked_sub(at).unwrap_or(0))
+                .unwrap_or(0)
+        } else {
+            0
         };
+        // emergency_withdraw is available when accumulated + current pause span
+        // reaches the delay threshold.
+        let available = accumulated
+            .checked_add(current_pause_span)
+            .map(|total| total >= EMERGENCY_EXIT_DELAY_SECS)
+            .unwrap_or(false);
         if !available {
             return Err(EscrowError::EmergencyExitNotAvailable);
         }
@@ -2862,6 +2943,31 @@ impl Escrow {
         env.events()
             .publish((symbol_short!("emerg"), id), (to_client, to_freelancer));
         Ok(())
+    }
+
+    /// Returns the ETA (in seconds from now) until `emergency_withdraw` becomes
+    /// available. Some: `Some(eta_secs)` means `eta_secs` more seconds must elapse
+    /// before the exit clock is satisfied. None: the exit is already available
+    /// (accumulated paused time + current pause span >= EMERGENCY_EXIT_DELAY_SECS).
+    pub fn get_emergency_exit_eta(env: Env) -> Option<u64> {
+        let now = env.ledger().timestamp();
+        let accumulated: u64 = env
+            .storage()
+            .instance()
+            .get::<_, u64>(&DataKey::AccumulatedPausedSecs)
+            .unwrap_or(0);
+        let current_pause_span: u64 = if Self::is_paused(env.clone()) {
+            let paused_at: Option<u64> = env.storage().instance().get(&DataKey::PausedAt);
+            paused_at
+                .map(|at| now.checked_sub(at).unwrap_or(0))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let total = accumulated
+            .checked_add(current_pause_span)?
+            .checked_sub(EMERGENCY_EXIT_DELAY_SECS)?;
+        Some(total)
     }
 
     /// `true` iff any pause category is set (see `get_pause_flags`).
