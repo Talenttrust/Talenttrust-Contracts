@@ -70,6 +70,8 @@ pub const FUNDING_WINDOW_SECS: u64 = 14 * 86_400;
 /// `created_at + SETTLEMENT_VALID_SECS`, `accept_settlement` returns
 /// `SettlementMismatch`.
 pub const SETTLEMENT_VALID_SECS: u64 = 7 * 86_400;
+/// Notice period before a client can cancel a funded escrow (3 days).
+pub const CANCEL_NOTICE_SECS: u64 = 3 * 86_400;
 /// Minimum amount for a single milestone: 0.1 token unit at 7 decimal places.
 pub const MIN_MILESTONE_AMOUNT: i128 = 1_000_000;
 /// Maximum total escrow value: 10^18 stroops.
@@ -178,7 +180,7 @@ pub enum EscrowError {
     TooManyFunders = 34,
     /// Escrow funding window has elapsed and it can no longer be funded.
     FundingExpired = 35,
-    /// Escrow funding window has not yet elapsed.
+    /// An expiry or notice deadline has not yet elapsed.
     NotExpired = 36,
     /// No pending change order or proposal exists for this escrow.
     ChangeOrderNotFound = 37,
@@ -405,6 +407,20 @@ pub struct CancelEvent {
     pub status: ContractStatus,
 }
 
+/// `(1, "can_req", id)` - the client requested cancellation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CancelRequestEvent {
+    pub requested_at: u64,
+}
+
+/// `(1, "can_wd", id)` - the client withdrew a cancellation request.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CancelRequestWithdrawnEvent {
+    pub requested_at: u64,
+}
+
 /// `(1, "rep", id)` — the client rated the freelancer.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -603,6 +619,8 @@ enum DataKey {
     ContractV(u64),
     /// Ledger timestamp at which the freelancer submitted a milestone.
     Submitted(u64, u32),
+    /// Ledger timestamp when the client requested cancellation.
+    CancelRequestedAt(u64),
     ReviewWindow(u64),
     PendingAdmin,
     /// Ledger timestamp at which the current continuous pause began.
@@ -830,6 +848,9 @@ fn summarize(c: &EscrowContract) -> Result<EscrowSummary, EscrowError> {
 /// Writes the newest envelope variant under `ContractV` (TTL bumped on the new
 /// key only) and drops any legacy entry: this is the lazy migration.
 fn save(env: &Env, c: &EscrowContract) {
+    if c.status != ContractStatus::Funded {
+        clear_cancel_request(env, c.id);
+    }
     let key = DataKey::ContractV(c.id);
     env.storage()
         .persistent()
@@ -1369,6 +1390,12 @@ fn review_window(env: &Env, id: u64) -> u64 {
 
 fn clear_settlement(env: &Env, id: u64) {
     env.storage().persistent().remove(&DataKey::Settlement(id));
+}
+
+fn clear_cancel_request(env: &Env, id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::CancelRequestedAt(id));
 }
 
 fn index_count_key(party: &Address, is_client: bool) -> DataKey {
@@ -4082,9 +4109,61 @@ impl Escrow {
             .unwrap_or(false)
     }
 
-    /// Client cancels the agreement and recovers unreleased funds, except the
-    /// funds backing milestones the freelancer already submitted: those stay in
-    /// escrow, claimable via `claim_milestone` once the review window elapses.
+    /// Client requests cancellation of a funded agreement. The client can cancel
+    /// after `CANCEL_NOTICE_SECS`; they may withdraw the request and start over.
+    pub fn request_cancel(env: Env, id: u64) -> Result<(), EscrowError> {
+        require_not_paused(&env, PAUSE_CANCEL)?;
+        let c = load(&env, id)?;
+        require_not_frozen(&env, id)?;
+        if is_stream(&env, id) {
+            return Err(EscrowError::InvalidStatus);
+        }
+        c.client.require_auth();
+        if c.status != ContractStatus::Funded {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let key = DataKey::CancelRequestedAt(id);
+        if env.storage().persistent().has(&key) {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let requested_at = env.ledger().timestamp();
+        env.storage().persistent().set(&key, &requested_at);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND,
+        );
+        events::cancel_requested(&env, id, requested_at);
+        Ok(())
+    }
+
+    /// Client withdraws a pending cancellation request, resetting the notice
+    /// clock if they request cancellation again.
+    pub fn withdraw_cancel_request(env: Env, id: u64) -> Result<(), EscrowError> {
+        require_not_paused(&env, PAUSE_CANCEL)?;
+        let c = load(&env, id)?;
+        require_not_frozen(&env, id)?;
+        if is_stream(&env, id) {
+            return Err(EscrowError::InvalidStatus);
+        }
+        c.client.require_auth();
+        if c.status != ContractStatus::Funded {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let key = DataKey::CancelRequestedAt(id);
+        let requested_at: u64 = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::InvalidStatus)?;
+        env.storage().persistent().remove(&key);
+        events::cancel_request_withdrawn(&env, id, requested_at);
+        Ok(())
+    }
+
+    /// Client cancels the agreement and recovers unreleased funds. Funded
+    /// escrows require an expired cancellation notice; created escrows cancel
+    /// immediately. Funds backing submitted milestones remain claimable.
     /// If any funds were held and refunded, cancellations is incremented for the client.
     pub fn cancel_contract(env: Env, id: u64) -> Result<(), EscrowError> {
         require_not_paused(&env, PAUSE_CANCEL)?;
@@ -4097,6 +4176,19 @@ impl Escrow {
         c.client.require_auth();
         if !matches!(c.status, ContractStatus::Created | ContractStatus::Funded) {
             return Err(EscrowError::InvalidStatus);
+        }
+        if c.status == ContractStatus::Funded {
+            let requested_at: u64 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::CancelRequestedAt(id))
+                .ok_or(EscrowError::NotExpired)?;
+            let cancel_at = requested_at
+                .checked_add(CANCEL_NOTICE_SECS)
+                .ok_or(EscrowError::ArithmeticOverflow)?;
+            if env.ledger().timestamp() < cancel_at {
+                return Err(EscrowError::NotExpired);
+            }
         }
         // Funds backing submitted milestones stay in escrow for the freelancer.
         let held = c.funded_amount - c.released_amount;
@@ -4394,6 +4486,7 @@ impl Escrow {
         let keys = [
             DataKey::FundBy(id),
             DataKey::Funders(id),
+            DataKey::CancelRequestedAt(id),
             DataKey::Frozen(id),
             DataKey::Payout(id),
             DataKey::Team(id),
@@ -4870,6 +4963,7 @@ impl Escrow {
             DataKey::Contract(id),
             DataKey::FundBy(id),
             DataKey::Funders(id),
+            DataKey::CancelRequestedAt(id),
             DataKey::Frozen(id),
             DataKey::Payout(id),
             DataKey::Team(id),
@@ -5333,6 +5427,20 @@ mod events {
                 to: c.client.clone(),
                 status: c.status,
             },
+        );
+    }
+
+    pub fn cancel_requested(env: &Env, id: u64, requested_at: u64) {
+        env.events().publish(
+            escrow_topic(symbol_short!("can_req"), id),
+            CancelRequestEvent { requested_at },
+        );
+    }
+
+    pub fn cancel_request_withdrawn(env: &Env, id: u64, requested_at: u64) {
+        env.events().publish(
+            escrow_topic(symbol_short!("can_wd"), id),
+            CancelRequestWithdrawnEvent { requested_at },
         );
     }
 

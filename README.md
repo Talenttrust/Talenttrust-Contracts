@@ -61,7 +61,8 @@ Machine-readable details are in [deployments/testnet.json](deployments/testnet.j
 | `set_terms(id, terms_hash, milestone_hashes)` | client | Commit a 32-byte terms hash and 0 or one spec hash per milestone (`InvalidMetadata` (`38`) otherwise); only while `Created` with nothing deposited (frozen afterwards, `InvalidStatus`); emits `(1, "terms", id) -> TermsEvent { terms_hash }` |
 | `deliver(id, index, delivery_hash)` | freelancer | Record/overwrite a milestone's delivery hash until it is released; emits `(1, "deliver", id) -> DeliverEvent { index, delivery_hash }` |
 | `expire_unfunded(id)` | anyone | After the 14-day funding window (`FUNDING_WINDOW_SECS`), cancel an escrow still `Created` with nothing released and refund any partial deposit to its funders; emits `("expired", id) -> refund`. `NotExpired` (`36`) before the deadline |
-| `cancel_contract(id)` | client | Refund unreleased funds and close (increments `cancellations` if funds held); funds backing submitted milestones stay in escrow for the freelancer to claim |
+| `request_cancel(id)` / `withdraw_cancel_request(id)` | client | Start or withdraw the 3-day notice before cancelling a `Funded` escrow; submits remain allowed during the notice |
+| `cancel_contract(id)` | client | `Created` escrows cancel immediately; `Funded` escrows require an expired cancellation request. Refunds unreleased funds while funds backing submitted milestones stay claimable by the freelancer |
 | `propose_settlement(id, proposer, freelancer_amount)` / `withdraw_settlement(id, proposer)` | client or freelancer | Propose (or withdraw, including after expiry) a split of the held balance (`0..=funded-released`, else `InvalidAmount`) on a `Created`/`Funded`/`Disputed` escrow; proposals expire after `SETTLEMENT_VALID_SECS` (7 days), any later deposit or release invalidates them, and re-proposing replaces any earlier (including expired) proposal. Emits `("settle_p", id) -> (proposer, freelancer_amount)` |
 | `accept_settlement(id, acceptor, freelancer_amount)` | the other party | Accept by echoing the amount (`SettlementMismatch` (`48`) on self-accept, missing proposal, different amount, or after `created_at + SETTLEMENT_VALID_SECS`); pays both sides, returns any dispute bond and closes the escrow as `Resolved` without the admin. Emits `("settled", id) -> (to_freelancer, to_client)` |
 | `get_settlement(id)` | - | Pending `SettlementProposal { proposer, freelancer_amount, created_at }` (still returns expired records; check `now <= created_at + SETTLEMENT_VALID_SECS`) |
@@ -120,12 +121,17 @@ Status transitions are centrally validated by a guarded state machine:
 - `Funded -> Completed`
 - `Created | Funded -> Disputed`
 - `Disputed -> Resolved`
-- `Created | Funded -> Cancelled`
+- Client cancellation: `Created -> Cancelled` immediately, or `Funded -> Cancelled` after a request has aged `CANCEL_NOTICE_SECS` (3 days)
 - `Funded | Completed -> Created` only through `accept_change_order` (a dedicated, separately guarded reopen), and `Funded -> Created` through `accept_amendment` when the new total exceeds the funding
 
 Any other status transition returns `EscrowError::InvalidTransition` (`20`). Attempting to `deposit_funds` on an already `Funded` contract returns `EscrowError::InvalidStatus` (`1`) up front.
 
 Resolved jobs allow reputation rating; dispute outcomes and cancellation metrics are tracked in persistent `Outcomes`.
+
+During a funded escrow's cancellation notice, the freelancer can continue
+submitting milestones. Funds backing submitted milestones remain committed to
+the freelancer when the client completes cancellation. Withdrawing the request
+removes its timestamp, so a later request starts a new notice period.
 
 Bonuses are allowed while an escrow is `Funded` or `Completed`; they do not change the escrow status or accounting.
 
@@ -163,6 +169,8 @@ Core lifecycle events are versioned and structured: escrow events use topics
 | dispute | `(1, "dispute", id)` | `DisputeEvent { by, status, bond }` | `open_dispute` |
 | resolved | `(1, "resolved", id)` | `ResolvedEvent { to_freelancer, to_client, status, bond_recipient, bond }` | `resolve_dispute`, panel settlement, `resolve_expired_dispute` |
 | cancel | `(1, "cancel", id)` | `CancelEvent { refund, to, status }` (`to` is the client; refunds go pro-rata to funders) | `cancel_contract` |
+| can_req | `(1, "can_req", id)` | `CancelRequestEvent { requested_at }` | `request_cancel` |
+| can_wd | `(1, "can_wd", id)` | `CancelRequestWithdrawnEvent { requested_at }` | `withdraw_cancel_request` |
 | rep | `(1, "rep", id)` | `ReputationEvent { freelancer, rating, completed_contracts, total_rating, weight }` | `issue_reputation` |
 | submit | `(1, "submit", id)` | `SubmitEvent { index, submitted_at }` | `submit_milestone` |
 | claim | `(1, "claim", id)` | `ClaimEvent { index, amount }` | `claim_milestone` |
@@ -287,7 +295,7 @@ or the escrow is frozen. Stream escrows are rejected before any storage write.
 | 33 | `RoleUnchanged` | `grant_role` on an existing member / `revoke_role` on a non-member |
 | 34 | `TooManyFunders` | `deposit_funds` / `deposit_from` by an 11th distinct funder |
 | 35 | `FundingExpired` | deposit into a `Created` escrow after its funding deadline |
-| 36 | `NotExpired` | `expire_unfunded` at or before the funding deadline; `resolve_expired_dispute` before the dispute timeout |
+| 36 | `NotExpired` | `expire_unfunded` at or before the funding deadline; `resolve_expired_dispute` before the dispute timeout; `cancel_contract` before a funded escrow's cancellation notice expires or without a request |
 | 37 | `ChangeOrderNotFound` | `accept_change_order` / `reject_change_order` without a pending proposal |
 | 38 | `InvalidMetadata` | `set_terms` — milestone hash count is neither 0 nor the milestone count |
 | 39 | `NoPendingUpgrade` | `cancel_upgrade` / `execute_upgrade` with nothing scheduled |
