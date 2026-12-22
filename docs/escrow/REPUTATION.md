@@ -16,10 +16,30 @@ After an escrow reaches `Completed` or `Resolved`, the freelancer may call `rate
 - rejects ratings outside `1..=5` (`InvalidRating`)
 - rejects escrows below `MIN_REPUTATION_VALUE` (`BelowReputationThreshold`)
 
-Successful issuance increments the client's `Reputation { completed_contracts, total_rating }` and emits `("rep_cli", id) -> (client, rating)`.
-- **Freelancer ratings (`issue_reputation`)**: After an escrow reaches `Completed` or `Resolved`, the client may rate the freelancer (`1..=5`) once per contract, provided the released amount meets `MIN_REPUTATION_VALUE` (`10_000_000`, i.e. 1 token unit at 7 decimals).
-- **Client ratings (`rate_client`)**: After an escrow reaches `Completed` or `Resolved`, the freelancer may rate the client (`1..=5`) once per contract.
-- **Rating voiding (`void_rating`)**: The contract admin may void a fraudulent freelancer rating, reversing its effect on both unweighted `Reputation` and `WeightedReputation` while leaving an on-chain audit trail.
+Successful issuance increments the client's `Reputation { completed_contracts, total_rating }`, stores a `ClientRatingRecord` under `DataKey::ClientRating(id)`, and emits `("rep_cli", id) -> (client, rating)`.
+
+### Voiding Client Ratings (`void_client_rating`)
+
+The contract admin may call `void_client_rating(env, id, reason)` to reverse a fraudulent client rating:
+
+1. **Admin authorization**: Requires admin via `require_admin(&env)` (`Unauthorized` / `NotInitialized`).
+2. **Pause check**: Fails with `Paused` if `PAUSE_REPUTATION` is active.
+3. **Record lookup**: Loads `DataKey::ClientRating(id)`, failing with `RatingNotFound` if absent.
+4. **Idempotency**: Fails with `RatingAlreadyVoided` if `record.voided` is already `true`.
+5. **Reversal**: Subtracts `record.rating` from `ClientReputation.total_rating` and `1` from `ClientReputation.completed_contracts` using saturating subtraction.
+6. **Audit trail**: Marks `record.voided = true` and emits `("rep_cvoid", id) -> (client, rating, reason)`.
+
+### `ClientRatingRecord`
+
+Stored under `DataKey::ClientRating(id)`:
+
+- `client: Address` — the client who was rated
+- `rating: u32` — the rating value (`1..=5`)
+- `issued_at: u64` — ledger timestamp when issued
+- `voided: bool` — set to `true` by `void_client_rating`
+
+This record survives compaction (it is not removed in `compact_escrow`) so voiding remains possible after the escrow data is reclaimed.
+Successful issuance increments the client's `Reputation { completed_contracts, total_rating }` and emits `(1, "rep_cli", id) -> ClientRatingEvent { client, rating }`.
 
 ## Data Structures
 
@@ -34,7 +54,6 @@ Stored under `DataKey::Reputation(freelancer)` and `DataKey::ClientReputation(cl
 
 Stored under `DataKey::WeightedRep(freelancer)`:
 
-- client ratings: success, authorization, duplicates, rating bounds, status gating, pause gate, dust rejection (`BelowReputationThreshold`) and the exact-threshold boundary
 - `weighted_rating_sum: i128` — sum of `released_amount * rating`
 - `weight_total: i128` — sum of `released_amount`
 - `rated_contracts: u32` — count of value-weighted rated contracts
@@ -87,7 +106,18 @@ The weight used for a rating is stored separately under `DataKey::RatingWeight(i
 5. **Reversal**:
    - Subtracts `record.rating` from `Reputation.total_rating` and `1` from `Reputation.completed_contracts` using saturating subtraction.
    - If `DataKey::RatingWeight(id)` exists, subtracts `weight * record.rating` from `WeightedReputation.weighted_rating_sum` (clamped at `>= 0`), subtracts `weight` from `WeightedReputation.weight_total` (clamped at `>= 0`), and decrements `WeightedReputation.rated_contracts` (saturating). Legacy ratings issued before weighting existed have no stored weight and only reverse the unweighted aggregate.
-   - Marks `record.voided = true` and publishes the `("rep_void", id)` event with `(freelancer, rating, reason)`.
+   - Marks `record.voided = true` and publishes `(1, "rep_void", id) -> RatingVoidedEvent { freelancer, rating, reason }`.
+
+## Freelancer Resignations
+
+`resign(id)` lets the freelancer walk away from a `Created` / `Funded` escrow: the unreleased balance is refunded to the funders and the escrow becomes `Cancelled`. Two records describe it:
+
+- `DataKey::Resigned(id)` — per-escrow flag, read with `was_resigned(id)`.
+- `DataKey::Resignations(freelancer)` — per-address counter, read with `get_resignations(freelancer)`.
+
+The counter is a separate `DataKey` on purpose. `Outcomes` keeps its existing layout, so entries written before this feature still decode. `resign` increments it once per call with checked arithmetic (`ArithmeticOverflow` on overflow). Client cancellations never touch it: `cancel_contract` only increments `Outcomes.cancellations`.
+
+The counter lives under the freelancer's address, not under the escrow id, so `compact_escrow` does not remove it. Once the escrow is compacted the `Resigned(id)` flag is gone, and the counter is the only remaining signal. `extend_reputation_ttl(freelancer)` extends its TTL together with the other reputation entries.
 
 ## Score Computation & Weighting
 
@@ -98,7 +128,8 @@ Each freelancer rating is weighted by the escrow's `released_amount` (`weight`).
 - `get_reputation_score(freelancer) -> Option<u32>` — value-weighted score in hundredths (e.g. `437` = `4.37`)
 - `get_rating(id) -> Option<RatingRecord>` — per-contract rating record and voided status
 - `get_client_reputation(client) -> Reputation` — unweighted client aggregate
-- `extend_reputation_ttl(freelancer)` — extends persistent storage TTL for a freelancer's reputation record
+- `get_resignations(freelancer) -> u32` — how many escrows the freelancer resigned from
+- `extend_reputation_ttl(freelancer)` — extends persistent storage TTL for a freelancer's reputation record, weighted reputation, client reputation, outcomes, bonus total and resignation counter
 
 `get_reputation_score` delegates to `reputation_score(w.weighted_rating_sum, w.weight_total)`:
 

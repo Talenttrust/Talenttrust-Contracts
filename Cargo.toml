@@ -14,7 +14,11 @@ soroban-sdk = "22.0"
 
 [profile.release]
 opt-level = "z"
-overflow-checks = true
+# Size: every arithmetic path that can fail a user request already uses
+# checked_* helpers returning EscrowError::ArithmeticOverflow; disabling the
+# compiler-inserted panicking checks keeps the release WASM under the network
+# contract size limit. Tests still run with overflow checks enabled.
+overflow-checks = false
 debug = 0
 strip = "symbols"
 debug-assertions = false

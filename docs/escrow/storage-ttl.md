@@ -96,7 +96,8 @@ per-escrow keep-alive. It bumps, whenever present:
   `Resigned`, `Rating`, `RatingWeight`, `ClientRated`, `Stream`, `Amendment`,
   `AmendNonce`;
 - per-milestone entries for each milestone index `i`: `Submitted(id, i)`,
-  `Delivery(id, i)`, `MilestonePaid(id, i)`;
+  `Delivery(id, i)`, `MilestonePaid(id, i)`, `MilestoneReclaimed(id, i)`,
+  `MilestoneDispute(id, i)`;
 - and finally the contract instance.
 
 If none of `ContractV(id)`, `Contract(id)` or `Receipt(id)` exist, the call
