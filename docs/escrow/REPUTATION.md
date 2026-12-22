@@ -39,6 +39,7 @@ Stored under `DataKey::ClientRating(id)`:
 - `voided: bool` — set to `true` by `void_client_rating`
 
 This record survives compaction (it is not removed in `compact_escrow`) so voiding remains possible after the escrow data is reclaimed.
+Successful issuance increments the client's `Reputation { completed_contracts, total_rating }` and emits `(1, "rep_cli", id) -> ClientRatingEvent { client, rating }`.
 
 ## Data Structures
 
@@ -105,7 +106,18 @@ The weight used for a rating is stored separately under `DataKey::RatingWeight(i
 5. **Reversal**:
    - Subtracts `record.rating` from `Reputation.total_rating` and `1` from `Reputation.completed_contracts` using saturating subtraction.
    - If `DataKey::RatingWeight(id)` exists, subtracts `weight * record.rating` from `WeightedReputation.weighted_rating_sum` (clamped at `>= 0`), subtracts `weight` from `WeightedReputation.weight_total` (clamped at `>= 0`), and decrements `WeightedReputation.rated_contracts` (saturating). Legacy ratings issued before weighting existed have no stored weight and only reverse the unweighted aggregate.
-   - Marks `record.voided = true` and publishes the `("rep_void", id)` event with `(freelancer, rating, reason)`.
+   - Marks `record.voided = true` and publishes `(1, "rep_void", id) -> RatingVoidedEvent { freelancer, rating, reason }`.
+
+## Freelancer Resignations
+
+`resign(id)` lets the freelancer walk away from a `Created` / `Funded` escrow: the unreleased balance is refunded to the funders and the escrow becomes `Cancelled`. Two records describe it:
+
+- `DataKey::Resigned(id)` — per-escrow flag, read with `was_resigned(id)`.
+- `DataKey::Resignations(freelancer)` — per-address counter, read with `get_resignations(freelancer)`.
+
+The counter is a separate `DataKey` on purpose. `Outcomes` keeps its existing layout, so entries written before this feature still decode. `resign` increments it once per call with checked arithmetic (`ArithmeticOverflow` on overflow). Client cancellations never touch it: `cancel_contract` only increments `Outcomes.cancellations`.
+
+The counter lives under the freelancer's address, not under the escrow id, so `compact_escrow` does not remove it. Once the escrow is compacted the `Resigned(id)` flag is gone, and the counter is the only remaining signal. `extend_reputation_ttl(freelancer)` extends its TTL together with the other reputation entries.
 
 ## Score Computation & Weighting
 
@@ -116,7 +128,8 @@ Each freelancer rating is weighted by the escrow's `released_amount` (`weight`).
 - `get_reputation_score(freelancer) -> Option<u32>` — value-weighted score in hundredths (e.g. `437` = `4.37`)
 - `get_rating(id) -> Option<RatingRecord>` — per-contract rating record and voided status
 - `get_client_reputation(client) -> Reputation` — unweighted client aggregate
-- `extend_reputation_ttl(freelancer)` — extends persistent storage TTL for a freelancer's reputation record
+- `get_resignations(freelancer) -> u32` — how many escrows the freelancer resigned from
+- `extend_reputation_ttl(freelancer)` — extends persistent storage TTL for a freelancer's reputation record, weighted reputation, client reputation, outcomes, bonus total and resignation counter
 
 `get_reputation_score` delegates to `reputation_score(w.weighted_rating_sum, w.weight_total)`:
 
