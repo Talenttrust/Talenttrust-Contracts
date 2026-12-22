@@ -5,95 +5,115 @@ path; undisputed milestones remain eligible to flow through the escrow lifecycle
 
 ## Overview
 
-When a party opens a dispute using `open_milestone_dispute(id, index)`, only the specific
-milestone at the given index is locked. The rest of the escrow continues to operate normally.
-This isolation prevents a single disputed milestone from blocking all other milestone releases
-or completions.
+When a party opens a dispute using `open_milestone_dispute(id, index, caller)`, only the
+specific milestone at the given index is locked. The rest of the escrow continues to operate
+normally. This isolation prevents a single contested deliverable from blocking every other
+milestone release, claim or partial release — the failure mode of the escrow-wide
+`open_dispute` path, which moves the whole escrow to `Disputed`.
 
 ## Storage
 
 The dispute state is stored under the side-entry data key `DataKey::MilestoneDispute(id, index)`,
-which records:
+which records a tuple of:
 
 - **opener**: The address that opened the dispute (client or freelancer)
 - **remaining**: The remaining unpaid amount of the disputed milestone at dispute open time
 - **bond**: The dispute bond posted by the opener, scaled to the milestone's remaining amount
 
-The escrow contract itself remains in its current `ContractStatus` (e.g., `Funded` or
-`Disputed` at the escrow level) — only the individual milestone is locked.
+The escrow itself keeps its current `ContractStatus` (`Funded` while the milestone dispute is
+open) — only the individual milestone is locked. The key is covered by `extend_escrow_ttl`
+(per-index side entry), removed by `compact_escrow`, and pinned by the exhaustive
+`DataKey` match plus the golden XDR vector test.
 
-## New Entrypoints
+## Entrypoints
 
 ### `open_milestone_dispute(env, id, index, caller)`
 
-- **Validates** the escrow and milestone exist, and the milestone is not already released.
-- **Collects** a dispute bond scaled to the milestone's remaining amount (not the full escrow total).
-- **Records** dispute state using `DataKey::MilestoneDispute(id, index)`.
-- **Preserves** the escrow-wide funded state — other milestones can still be released.
-- **Emits** `milestone_dispute` event with `(id, index, caller, remaining, bond)`.
+- **Authenticates** `caller`, who must be the escrow's client or freelancer (`Unauthorized`
+  otherwise).
+- **Validates** that the escrow exists, is not frozen, is `Funded`, and that the milestone is
+  unreleased and unreclaimed (`MilestoneAlreadyReleased` otherwise).
+- **Rejects** a second dispute on the same milestone; the error enum is at the Soroban
+  50-case cap, so the duplicate-entry code `DuplicateIndex` is reused.
+- **Collects** a dispute bond scaled to the milestone's remaining amount:
+  `bond = dispute_bond(remaining)` (2% of the remaining amount, floor `0`). The bond is
+  transferred from the opener and added to the token liability (`get_liability` = held
+  funds + bonds).
+- **Records** the dispute state using `DataKey::MilestoneDispute(id, index)` and increments
+  the opener's `Outcomes::disputes_opened` counter.
+- **Preserves** the escrow-wide `Funded` status — other milestones can still be released.
+- **Emits** `(1, "mdisp", id) -> MilestoneDisputeEvent { index, opener, remaining, bond }`.
 
-**Key behaviors:**
-- The escrow stays in its current status; no status transition occurs at the escrow level.
-- Only the disputed milestone's remaining amount is locked; other milestones are unaffected.
-- The dispute bond is refundable and tracked separately from the held escrow balance.
-- If the milestone is already released, the call fails with `MilestoneAlreadyReleased`.
+### `resolve_milestone_dispute(env, caller, id, index, freelancer_bps, bond_to_opener)`
 
-### `resolve_milestone_dispute(env, caller, id, index, freelancer_bps)`
-
-- **Restricts** resolution to the authorized Resolver/admin (or a party holding the `Resolver` role).
-- **Splits** only the disputed milestone's remaining amount according to `freelancer_bps`:
-  - `to_freelancer = mul_bps(milestone_remaining, freelancer_bps)`
-  - `to_client = milestone_remaining - to_freelancer`
-- **Settles** the associated bond: returns to the opener if `freelancer_bps >= DISPUTE_WIN_THRESHOLD_BPS`
-  (5,000 bps / 50%), otherwise to the counterparty.
-- **Updates** milestone outcomes for both parties (incrementing `disputes_won`/`disputes_lost`).
-- **Emits** `milestone_resolved` event with `(id, index, freelancer_bps, to_freelancer, to_client, bond, recipient)`.
-
-**Key behaviors:**
-- Prevents double resolution — the dispute state is removed after resolution.
-- The disputed milestone is marked as released after resolution.
-- Other milestones remain in their current state (released or pending).
-- If the escrow has other unresolved disputes, they continue independently.
+- **Restricts** resolution to a caller holding the `Resolver` role (the admin holds it
+  implicitly) who is not a party to the escrow, exactly like `resolve_dispute`
+  (`Unauthorized` otherwise).
+- **Splits** only the disputed milestone's remaining amount according to `freelancer_bps`
+  (`InvalidSplit` above 10,000 bps):
+  - `to_freelancer = mul_bps(remaining, freelancer_bps)`, paid through `pay_out`
+  - `to_client = remaining - to_freelancer`, refunded with `refund_funders_shrink`
+- **Marks** the disputed milestone settled (`released = true`) and clears its partial-paid
+  and submitted side entries; other milestones are untouched.
+- **Settles** the bond: it returns to the opener when `bond_to_opener` is true, otherwise to
+  the counterparty. Bond settlement is never part of the held balance.
+- **Updates** milestone outcomes for both parties through the shared win/loss threshold
+  (`freelancer_bps >= DISPUTE_WIN_THRESHOLD_BPS`).
+- **Runs** the completion check: the escrow transitions to `Completed` (and emits
+  `(1, "complete", id)`) only when every milestone is settled.
+- **Emits** `(1, "mres", id) -> MilestoneResolvedEvent { index, freelancer_bps,
+  to_freelancer, to_client, bond, bond_recipient }`.
 
 ## Independent Milestone Operation
 
 | Scenario | Behavior |
 |---|---|
-| Release milestone M while milestone N is disputed | ✅ Allowed, if M is otherwise eligible (not released, in-order for sequential escrows) |
-| The disputed milestone cannot be released before resolution | ✅ Attempting `release_milestone` on a disputed milestone fails with `MilestoneLockedByDispute` |
-| `cancel_contract` cannot refund the disputed milestone's locked amount | ✅ Funds backing the disputed milestone remain in escrow, claimable via `claim_milestone` after review window |
-| Other eligible milestones continue to operate | ✅ Unrelated milestones flow normally |
-| Completing the final undisputed milestone | ✅ Correctly marks escrow complete, even if another milestone was previously disputed and resolved |
-| Resolving the final outstanding dispute | ✅ Correctly updates escrow completion state |
+| Release milestone M while milestone N is disputed | Allowed when M is otherwise eligible (in-order for sequential escrows) |
+| `release_milestone` on the disputed milestone | Rejected with `InvalidStatus` (error-code reuse; the enum is capped at 50 cases) |
+| `release_partial` on the disputed milestone | Rejected with `InvalidStatus` |
+| `release_milestones` batch containing the disputed index | Rejected with `InvalidStatus` (all-or-nothing validation) |
+| `claim_milestone` on the disputed milestone | Rejected with `InvalidStatus` |
+| `reclaim_overdue` on the disputed milestone | Rejected with `InvalidStatus` |
+| `cancel_contract` while a milestone dispute is open | Refunds only undisputed, unsubmitted milestones; the disputed milestone's remaining amount and its bond stay held |
+| Other eligible milestones continue to operate | Unrelated milestones flow normally |
+| Completing the final undisputed milestone | Correctly marks the escrow `Completed` once no disputed milestone is left |
+| Resolving the final outstanding dispute | Correctly updates escrow completion state |
+| Emergency exit (`emergency_withdraw`) | Treats a disputed milestone like a submitted one: its remaining amount stays on the freelancer side of the split and the dispute record is cleared |
+
+Resolution stays available on a `Cancelled` escrow, so a cancel can never strand the locked
+milestone amount: the resolver still splits it and settles the bond.
 
 ## Accounting Invariants
 
-The following invariants are carefully maintained:
-
-- **Funded amount**: The escrow's `funded_amount` is unchanged by milestone-level disputes.
-- **Released amount**: Only the disputed milestone's remaining amount is split; other released amounts are unaffected.
-- **Remaining milestone balances**: After dispute resolution, the resolved milestone's `remaining` becomes 0
-  (marked `released: true`).
-- **Bonds**: The dispute bond is settled independently and is never part of the held balance.
-- **Liability**: `get_liability` includes claimable balances from failed payouts, but milestone dispute
-  locks do not affect the overall liability calculation.
-- **Escrow completion**: The escrow is marked `Completed` only when all milestones are released
-  and no unresolved disputes remain.
+- **Funded amount**: unchanged by opening a milestone dispute; reduced only by the refunded
+  half of the split at resolution.
+- **Released amount**: increased by the freelancer-side share of the disputed milestone only.
+- **Liability**: after opening, `get_liability(token) == held funds + posted bonds`; after
+  resolution the milestone split and the bond both leave the liability ledger, so liability
+  again equals held funds (zero once every milestone is settled).
+- **Bonds**: settled independently of the held balance and never counted as escrow funds.
+- **Escrow status**: stays `Funded` during a milestone dispute and reaches `Completed` once
+  everything is settled.
 
 ## Regression Tests
 
-The following test scenarios are covered:
+Tests are named `milestone_dispute_*` in `contracts/escrow/src/test.rs` and run with
+`cargo test -p escrow milestone_dispute`:
 
-1. **Single milestone dispute**: Open and resolve a dispute on one milestone; verify other milestones
-   can still be released.
-2. **Multiple milestones, single dispute**: Open disputes on multiple milestones independently; verify
-   each can be resolved without affecting the others.
-3. **Dispute blocks release**: Verify that attempting to release a disputed milestone fails.
-4. **Final milestone completion**: After all milestones are released (some via dispute resolution),
-   the escrow correctly transitions to `Completed`.
-5. **Cancellation with disputed milestone**: Verify that `cancel_contract` preserves the disputed
-   milestone's locked amount and does not refund it to the client.
-6. **Authorization failures**: Verify that non-resolvers cannot resolve milestone disputes.
-7. **Double resolution prevention**: Verify that resolving an already-resolved milestone fails.
-8. **Claimable fallback integration**: Verify that failed payouts during dispute resolution correctly
-   credit claimable balances instead of reverting.
+1. `milestone_dispute_locks_only_that_milestone` — single milestone dispute: every mutation
+   path on the disputed index is rejected, other milestones still release, the split and bond
+   settle only that milestone, liability equals held funds plus bonds, and the escrow
+   completes afterwards.
+2. `milestone_dispute_bond_returned_to_opener` — bond settlement to the opener and full
+   completion.
+3. `milestone_dispute_double_open_rejected` — double-open prevention plus independent
+   disputes on different milestones.
+4. `milestone_dispute_requires_a_party` — opening auth (non-party `Unauthorized`, released
+   milestone rejected).
+5. `milestone_dispute_resolver_auth` — a party acting as resolver, a non-resolver, resolving
+   a milestone without an open dispute, and an invalid split.
+6. `milestone_dispute_pause_and_freeze_gates` — the dispute and release pause categories and
+   the freeze gate; resolution stays available so funds are never stranded.
+7. `milestone_dispute_cancel_keeps_locked_amount` — cancellation keeps the disputed
+   milestone's remaining amount (and bond) held, and the resolver settles it afterwards.
+8. `milestone_dispute_outcomes_recorded` — win/loss outcome accounting for both parties.

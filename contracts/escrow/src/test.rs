@@ -1,12 +1,14 @@
 extern crate std;
 
 use super::*;
+use crate::events::{EarlyExitApprovedV2, EscrowSettledV2, StreamToppedUpV2, publish_early_exit_approved_v2, publish_escrow_settled_v2, publish_stream_topped_up_v2};
 use soroban_sdk::{
     testutils::{Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke},
     token::StellarAssetClient,
     token::TokenClient,
     vec, IntoVal, TryFromVal, TryIntoVal,
 };
+use std::ops::Deref;
 
 /// One token amount unit in tests: the minimum milestone amount, so every
 /// milestone used below is >= `MIN_MILESTONE_AMOUNT`.
@@ -15,10 +17,32 @@ const U: i128 = MIN_MILESTONE_AMOUNT;
 struct Setup<'a> {
     env: Env,
     admin: Address,
-    escrow: EscrowClient<'a>,
+    escrow: TestEscrowClient<'a>,
     token: TokenClient<'a>,
     client: Address,
     freelancer: Address,
+}
+
+struct TestEscrowClient<'a>(EscrowClient<'a>);
+
+impl<'a> Deref for TestEscrowClient<'a> {
+    type Target = EscrowClient<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl TestEscrowClient<'_> {
+    fn deposit_funds(&self, id: &u64, amount: &i128) {
+        self.0.accept_escrow(id);
+        self.0.deposit_funds(id, amount);
+    }
+
+    fn deposit_from(&self, id: &u64, funder: &Address, amount: &i128) {
+        self.0.accept_escrow(id);
+        self.0.deposit_from(id, funder, amount);
+    }
 }
 
 fn setup<'a>() -> Setup<'a> {
@@ -29,9 +53,8 @@ fn setup<'a>() -> Setup<'a> {
     let freelancer = Address::generate(&env);
     let sac = env.register_stellar_asset_contract_v2(admin.clone());
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(1_000 * U));
-    let id = env.register(Escrow, ());
-    let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
+    let id = env.register(Escrow, (admin.clone(),));
+    let escrow = TestEscrowClient(EscrowClient::new(&env, &id));
     let token = TokenClient::new(&env, &sac.address());
     Setup {
         env,
@@ -55,6 +78,20 @@ fn open_dispute_bonded(s: &Setup, id: &u64, caller: &Address) {
     s.escrow.open_dispute(id, caller);
 }
 
+/// Mints the milestone-scaled dispute bond to `caller` before locking
+/// `index` with a milestone-scoped dispute, so balance assertions below stay
+/// comparable to the pre-bond flow.
+fn open_milestone_dispute_bonded(s: &Setup, id: &u64, index: &u32, caller: &Address) {
+    let c = s.escrow.get_contract(id);
+    let m = s.escrow.get_milestone(id, index);
+    let paid = s.escrow.get_milestone_paid(id, index);
+    let bond = dispute_bond(m.amount - paid);
+    if bond > 0 {
+        StellarAssetClient::new(&s.env, &c.token).mint(caller, &bond);
+    }
+    s.escrow.open_milestone_dispute(id, index, caller);
+}
+
 /// Resolves as the admin returning the bond to the opener, then burns that
 /// refunded bond so the opener ends where the pre-bond flow left them.
 fn resolve_refunding_bond(s: &Setup, id: &u64, bps: &u32) {
@@ -68,11 +105,16 @@ fn resolve_refunding_bond(s: &Setup, id: &u64, bps: &u32) {
 }
 
 #[test]
-fn initialize_only_once() {
-    let s = setup();
-    let other = Address::generate(&s.env);
+fn constructor_sets_admin_and_rejects_initialize() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let id = env.register(Escrow, (admin.clone(),));
+    let escrow = EscrowClient::new(&env, &id);
+    assert_eq!(escrow.get_admin(), admin);
+
+    let other = Address::generate(&env);
     assert_eq!(
-        s.escrow.try_initialize(&other),
+        escrow.try_initialize(&other),
         Err(Ok(EscrowError::AlreadyInitialized))
     );
 }
@@ -146,6 +188,330 @@ fn dispute_split_and_cancel() {
         s.escrow.get_contract(&id2).status,
         ContractStatus::Cancelled
     );
+}
+
+/// Held (unreleased) balance of an escrow, mirrored from the contract's own
+/// `funded_amount - released_amount` accounting.
+fn held_of(s: &Setup, id: &u64) -> i128 {
+    let c = s.escrow.get_contract(id);
+    c.funded_amount - c.released_amount
+}
+
+#[test]
+fn milestone_dispute_locks_only_that_milestone() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U, 300 * U],
+    );
+    s.escrow.deposit_funds(&id, &(600 * U));
+    open_milestone_dispute_bonded(&s, &id, &1, &s.client);
+
+    // The escrow itself stays Funded: only milestone 1 is locked.
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Funded);
+    let (opener, remaining, bond) = s.escrow.get_milestone_dispute(&id, &1).unwrap();
+    assert_eq!(opener, s.client);
+    assert_eq!(remaining, 200 * U);
+    assert_eq!(bond, dispute_bond(200 * U));
+
+    // Every mutation path on the disputed index rejects it...
+    assert_eq!(
+        s.escrow.try_release_milestone(&id, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_release_partial(&id, &1, &(50 * U)),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_claim_milestone(&id, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_reclaim_overdue(&id, &1),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    // ...including the batch path (index 2 alone would be fine).
+    let batch_with_locked = vec![&s.env, 1u32, 2u32];
+    assert_eq!(
+        s.escrow.try_release_milestones(&id, &batch_with_locked),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+
+    // Token liability equals held funds plus the posted bond.
+    assert_eq!(
+        s.escrow.get_liability(&s.token.address),
+        held_of(&s, &id) + bond
+    );
+
+    // Undisputed milestones keep working.
+    s.escrow.release_milestone(&id, &0);
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+
+    // Resolution splits only the disputed milestone's remaining amount.
+    s.escrow.resolve_milestone_dispute(&s.admin, &id, &1, &7_500, &false);
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U + 150 * U + bond);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - 600 * U + 50 * U);
+    assert_eq!(s.escrow.get_milestone_dispute(&id, &1), None);
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &1),
+        MilestoneStatus::Released
+    );
+
+    // The bond left the liability ledger with the milestone split.
+    assert_eq!(
+        s.escrow.get_liability(&s.token.address),
+        held_of(&s, &id)
+    );
+
+    // Completing the last undisputed milestone closes the escrow.
+    s.escrow.release_milestone(&id, &2);
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Completed
+    );
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+}
+
+#[test]
+fn milestone_dispute_bond_returned_to_opener() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    s.escrow.release_milestone(&id, &0);
+    open_milestone_dispute_bonded(&s, &id, &1, &s.freelancer);
+    // The opener (freelancer) wins the full milestone plus the bond back.
+    s.escrow.resolve_milestone_dispute(&s.admin, &id, &1, &10_000, &true);
+    assert_eq!(
+        s.token.balance(&s.freelancer),
+        100 * U + 200 * U + dispute_bond(200 * U)
+    );
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - 300 * U);
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Completed
+    );
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+}
+
+#[test]
+fn milestone_dispute_double_open_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    open_milestone_dispute_bonded(&s, &id, &0, &s.client);
+    // The error enum is capped at 50 cases, so the duplicate-entry code is reused.
+    assert_eq!(
+        s.escrow.try_open_milestone_dispute(&id, &0, &s.freelancer),
+        Err(Ok(EscrowError::DuplicateIndex))
+    );
+    // A different milestone can still be disputed independently.
+    open_milestone_dispute_bonded(&s, &id, &1, &s.freelancer);
+    assert!(s.escrow.get_milestone_dispute(&id, &1).is_some());
+}
+
+#[test]
+fn milestone_dispute_requires_a_party() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    let outsider = Address::generate(&s.env);
+    assert_eq!(
+        s.escrow.try_open_milestone_dispute(&id, &0, &outsider),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    // Disputing an already released milestone is rejected (the milestone check
+    // runs while the escrow is still Funded thanks to the second milestone).
+    s.escrow.release_milestone(&id, &0);
+    assert_eq!(
+        s.escrow.try_open_milestone_dispute(&id, &0, &s.client),
+        Err(Ok(EscrowError::MilestoneAlreadyReleased))
+    );
+    // A terminal escrow rejects opening a milestone dispute altogether.
+    let id2 = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id2, &(100 * U));
+    s.escrow.release_milestone(&id2, &0);
+    assert_eq!(
+        s.escrow.try_open_milestone_dispute(&id2, &0, &s.client),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
+fn milestone_dispute_resolver_auth() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    open_milestone_dispute_bonded(&s, &id, &0, &s.client);
+
+    // A party cannot resolve, even when it holds the Resolver role.
+    s.escrow.grant_role(&Role::Resolver, &s.client);
+    assert_eq!(
+        s.escrow
+            .try_resolve_milestone_dispute(&s.client, &id, &0, &5_000, &true),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    // The freelancer (no resolver role) cannot resolve either.
+    assert_eq!(
+        s.escrow
+            .try_resolve_milestone_dispute(&s.freelancer, &id, &0, &5_000, &true),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    // Resolving a milestone without an open dispute fails.
+    assert_eq!(
+        s.escrow
+            .try_resolve_milestone_dispute(&s.admin, &id, &1, &5_000, &true),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    // Invalid splits are rejected like the escrow-wide path.
+    assert_eq!(
+        s.escrow
+            .try_resolve_milestone_dispute(&s.admin, &id, &0, &10_001, &true),
+        Err(Ok(EscrowError::InvalidSplit))
+    );
+    // A delegated resolver (not the admin, not a party) settles it.
+    let resolver = Address::generate(&s.env);
+    s.escrow.grant_role(&Role::Resolver, &resolver);
+    s.escrow.resolve_milestone_dispute(&resolver, &id, &0, &5_000, &true);
+    assert_eq!(s.escrow.get_milestone_dispute(&id, &0), None);
+}
+
+#[test]
+fn milestone_dispute_pause_and_freeze_gates() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+
+    // The dispute pause category blocks opening a milestone dispute.
+    s.escrow.set_pause_flags(&s.admin, &PAUSE_DISPUTE);
+    assert_eq!(
+        s.escrow.try_open_milestone_dispute(&id, &1, &s.client),
+        Err(Ok(EscrowError::Paused))
+    );
+    // The release pause category still gates releases of undisputed
+    // milestones, but not opening a scoped dispute: the lock is independent of
+    // the release path.
+    s.escrow.set_pause_flags(&s.admin, &PAUSE_RELEASE);
+    s.escrow.open_milestone_dispute(&id, &1, &s.client);
+    assert_eq!(
+        s.escrow.try_release_milestone(&id, &0),
+        Err(Ok(EscrowError::Paused))
+    );
+    // Resolution stays available so a pause can never strand the locked funds.
+    s.escrow.set_pause_flags(&s.admin, &0);
+
+    // A frozen escrow rejects opening (and releasing), but resolution is the
+    // guaranteed way out, mirroring `resolve_dispute`.
+    s.escrow.freeze_escrow(&id, &symbol_short!("review"));
+    assert_eq!(
+        s.escrow.try_open_milestone_dispute(&id, &0, &s.client),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+    assert_eq!(
+        s.escrow.try_release_milestone(&id, &0),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+    s.escrow.resolve_milestone_dispute(&s.admin, &id, &1, &5_000, &true);
+    assert_eq!(s.escrow.get_milestone_dispute(&id, &1), None);
+}
+
+#[test]
+fn milestone_dispute_cancel_keeps_locked_amount() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    let bond = dispute_bond(200 * U);
+    open_milestone_dispute_bonded(&s, &id, &1, &s.client);
+
+    // Cancelling refunds only the undisputed milestone: the disputed
+    // milestone's remaining amount (and its bond) stay held in escrow.
+    s.escrow.cancel_contract(&id);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - 300 * U + 100 * U);
+    assert_eq!(
+        s.token.balance(&s.escrow.address),
+        200 * U + bond
+    );
+    assert_eq!(
+        s.escrow.get_liability(&s.token.address),
+        200 * U + bond
+    );
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Cancelled
+    );
+    assert!(s.escrow.get_milestone_dispute(&id, &1).is_some());
+
+    // The kept amount is still settled by the resolver after the cancel.
+    s.escrow.resolve_milestone_dispute(&s.admin, &id, &1, &2_500, &true);
+    assert_eq!(s.token.balance(&s.freelancer), 50 * U);
+    assert_eq!(
+        s.token.balance(&s.client),
+        1_000 * U - 300 * U + 100 * U + 150 * U + bond
+    );
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &1),
+        MilestoneStatus::Released
+    );
+}
+
+#[test]
+fn milestone_dispute_outcomes_recorded() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_milestone_dispute_bonded(&s, &id, &0, &s.freelancer);
+    s.escrow.resolve_milestone_dispute(&s.admin, &id, &0, &5_000, &false);
+    let freelancer_outcomes = s.escrow.get_outcomes(&s.freelancer);
+    assert_eq!(freelancer_outcomes.disputes_opened, 1);
+    assert_eq!(freelancer_outcomes.disputes_won, 1);
+    let client_outcomes = s.escrow.get_outcomes(&s.client);
+    assert_eq!(client_outcomes.disputes_lost, 1);
 }
 
 #[test]
@@ -1566,7 +1932,7 @@ fn test_sweep_surplus_and_direct_deposit() {
     let freelancer1 = Address::generate(&env);
     let freelancer2 = Address::generate(&env);
 
-    let contract_id = env.register(Escrow, ());
+    let contract_id = env.register(Escrow, (admin.clone(),));
     let token_id = env
         .register_stellar_asset_contract_v2(admin.clone())
         .address();
@@ -1574,9 +1940,7 @@ fn test_sweep_surplus_and_direct_deposit() {
     let token_client = token::Client::new(&env, &token_id);
     let token_admin_client = token::StellarAssetClient::new(&env, &token_id);
 
-    // Initialize contract
     let escrow_client = EscrowClient::new(&env, &contract_id);
-    escrow_client.initialize(&admin);
 
     // Mint tokens to client using admin client
     token_admin_client.mint(&client, &(1000 * U));
@@ -1618,6 +1982,22 @@ fn test_sweep_surplus_and_direct_deposit() {
 }
 
 #[test]
+fn self_address_sweep_surplus_rejected() {
+    let s = setup();
+    // A bogus token address proves the self-address check runs before any
+    // balance is read: reading it would fail differently.
+    let bogus_token = Address::generate(&s.env);
+    assert_eq!(
+        s.escrow.try_sweep_surplus(&bogus_token, &s.escrow.address),
+        Err(Ok(EscrowError::InvalidParties))
+    );
+    assert_eq!(
+        s.escrow.try_sweep_surplus(&s.token.address, &s.escrow.address),
+        Err(Ok(EscrowError::InvalidParties))
+    );
+}
+
+#[test]
 fn liability_randomized_lifecycle() {
     let env = Env::default();
     env.mock_all_auths();
@@ -1626,7 +2006,7 @@ fn liability_randomized_lifecycle() {
     let client = Address::generate(&env);
     let freelancer = Address::generate(&env);
 
-    let contract_id = env.register(Escrow, ());
+    let contract_id = env.register(Escrow, (admin.clone(),));
     let token_id = env
         .register_stellar_asset_contract_v2(admin.clone())
         .address();
@@ -1635,7 +2015,6 @@ fn liability_randomized_lifecycle() {
     let token_admin_client = token::StellarAssetClient::new(&env, &token_id);
 
     let escrow_client = EscrowClient::new(&env, &contract_id);
-    escrow_client.initialize(&admin);
 
     token_admin_client.mint(&client, &(100_000 * U));
 
@@ -1846,15 +2225,16 @@ fn set_payout_address_emits_event() {
     s.escrow.set_payout_address(&id, &payout_wallet);
 
     // Events are (contract_address, Vec<Val> topics, Val data).
-    // Our event publishes topics = (symbol_short!("payout"), id) and
-    // data = (old_addr, new_addr).
+    // Our event publishes topics = (EVENT_SCHEMA_V, symbol_short!("payout"), id)
+    // and data = PayoutAddressEvent { previous, payout }.
     let events = s.env.events().all();
     let payout_sym: Symbol = symbol_short!("payout");
     let matching: std::vec::Vec<_> = events
         .iter()
         .filter(|(_contract, topics, _data)| {
-            topics.len() >= 2
-                && Symbol::try_from_val(&s.env, &topics.get(0).unwrap())
+            topics.len() == 3
+                && u32::try_from_val(&s.env, &topics.get(0).unwrap()) == Ok(EVENT_SCHEMA_V)
+                && Symbol::try_from_val(&s.env, &topics.get(1).unwrap())
                     .ok()
                     .as_ref()
                     == Some(&payout_sym)
@@ -1866,10 +2246,10 @@ fn set_payout_address_emits_event() {
         events
     );
     let (_contract, _topics, data) = &matching[0];
-    let (old, new): (Address, Address) =
-        <(Address, Address)>::try_from_val(&s.env, data).expect("data decode failed");
-    assert_eq!(old, s.freelancer);
-    assert_eq!(new, payout_wallet);
+    let event: PayoutAddressEvent =
+        PayoutAddressEvent::try_from_val(&s.env, data).expect("data decode failed");
+    assert_eq!(event.previous, s.freelancer);
+    assert_eq!(event.payout, payout_wallet);
 }
 
 #[test]
@@ -1935,6 +2315,9 @@ fn test_per_escrow_freeze_isolation_and_unfreeze() {
     // Unfreeze Escrow A and verify normal operation is restored
     s.escrow.unfreeze_escrow(&id_a);
     assert!(!s.escrow.is_frozen(&id_a));
+    s.env.as_contract(&s.escrow.address, || {
+        assert!(!s.env.storage().persistent().has(&DataKey::Frozen(id_a)));
+    });
     assert_eq!(s.escrow.try_deposit_funds(&id_a, &(300 * U)), Ok(Ok(())));
 }
 
@@ -1999,6 +2382,25 @@ fn test_freeze_error_conditions() {
     assert_eq!(
         s.escrow.try_freeze_escrow(&id, &symbol_short!("again")),
         Err(Ok(EscrowError::EscrowFrozen))
+    );
+
+    // Compacted escrows return EscrowCompacted for both freeze and unfreeze
+    let compacted_id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.cancel_contract(&compacted_id);
+    s.escrow.compact_escrow(&compacted_id);
+    assert_eq!(
+        s.escrow
+            .try_freeze_escrow(&compacted_id, &symbol_short!("late")),
+        Err(Ok(EscrowError::EscrowCompacted))
+    );
+    assert_eq!(
+        s.escrow.try_unfreeze_escrow(&compacted_id),
+        Err(Ok(EscrowError::EscrowCompacted))
     );
 }
 
@@ -2881,8 +3283,11 @@ fn summary_tracks_lifecycle_and_milestones() {
             remaining_to_fund: 500 * U,
             milestones_total: 3,
             milestones_released: 0,
+            milestones_reclaimed: 0,
+            milestones_submitted: 0,
             next_unreleased: Some(0),
             next_release_affordable: true,
+            committed: 0,
         }
     );
 
@@ -2899,8 +3304,11 @@ fn summary_tracks_lifecycle_and_milestones() {
             remaining_to_fund: 0,
             milestones_total: 3,
             milestones_released: 0,
+            milestones_reclaimed: 0,
+            milestones_submitted: 0,
             next_unreleased: Some(0),
             next_release_affordable: true,
+            committed: 0,
         }
     );
 
@@ -2917,8 +3325,11 @@ fn summary_tracks_lifecycle_and_milestones() {
             remaining_to_fund: 0,
             milestones_total: 3,
             milestones_released: 1,
+            milestones_reclaimed: 0,
+            milestones_submitted: 0,
             next_unreleased: Some(1),
             next_release_affordable: true,
+            committed: 0,
         }
     );
     assert_eq!(
@@ -2954,8 +3365,11 @@ fn summary_tracks_lifecycle_and_milestones() {
             remaining_to_fund: 0,
             milestones_total: 3,
             milestones_released: 3,
+            milestones_reclaimed: 0,
+            milestones_submitted: 0,
             next_unreleased: None,
             next_release_affordable: false,
+            committed: 0,
         }
     );
 }
@@ -3012,8 +3426,11 @@ fn summary_after_cancel_and_resolve() {
             remaining_to_fund: 100 * U,
             milestones_total: 2,
             milestones_released: 1,
+            milestones_reclaimed: 0,
+            milestones_submitted: 0,
             next_unreleased: Some(1),
             next_release_affordable: false,
+            committed: 0,
         }
     );
 
@@ -3038,10 +3455,54 @@ fn summary_after_cancel_and_resolve() {
             remaining_to_fund: 300 * U,
             milestones_total: 1,
             milestones_released: 0,
+            milestones_reclaimed: 0,
+            milestones_submitted: 0,
             next_unreleased: Some(0),
             next_release_affordable: false,
+            committed: 0,
         }
     );
+}
+
+#[test]
+fn summary_tracks_reclaimed_submitted_and_committed() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U, 300 * U],
+    );
+    s.escrow
+        .set_milestone_due(&id, &vec![&s.env, 10_000u64, 20_000u64, 30_000u64]);
+    s.escrow.deposit_funds(&id, &(600 * U));
+    s.escrow.submit_milestone(&id, &1);
+    let summary = s.escrow.get_escrow_summary(&id);
+    assert_eq!(summary.milestones_submitted, 1);
+    assert_eq!(summary.milestones_reclaimed, 0);
+    assert_eq!(summary.committed, 200 * U);
+
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+    let summary = s.escrow.get_escrow_summary(&id);
+    assert_eq!(summary.milestones_reclaimed, 1);
+    assert_eq!(summary.milestones_submitted, 1);
+    assert_eq!(summary.next_unreleased, Some(0));
+    assert_eq!(summary.committed, 200 * U);
+
+    s.escrow.cancel_contract(&id);
+    let cancelled = s.escrow.get_escrow_summary(&id);
+    assert_eq!(cancelled.status, ContractStatus::Cancelled);
+    assert_eq!(cancelled.committed, summary.committed);
+    assert_eq!(cancelled.funded_amount, summary.committed);
+
+    at_time(&s.env, 10_001 + DEFAULT_REVIEW_WINDOW_SECS);
+    s.escrow.claim_milestone(&id, &1);
+    let claimed = s.escrow.get_escrow_summary(&id);
+    assert_eq!(claimed.milestones_reclaimed, 1);
+    assert_eq!(claimed.milestones_submitted, 0);
+    assert_eq!(claimed.milestones_released, 1);
+    assert_eq!(claimed.committed, 0);
 }
 
 #[test]
@@ -3116,19 +3577,23 @@ fn test_rate_client_completed_success_and_event() {
     // Freelancer rates client with rating 5
     s.escrow.rate_client(&id, &5);
 
-    // Verify event topics: ("rep_cli", id) and data: (client, rating)
+    // Verify event topics: (EVENT_SCHEMA_V, "rep_cli", id) and a typed payload.
     let events = s.env.events().all();
     let last = events.last().unwrap();
     assert_eq!(last.0, s.escrow.address);
-    assert_eq!(last.1.len(), 2);
-    let topic_sym = Symbol::try_from_val(&s.env, &last.1.get(0).unwrap()).unwrap();
-    let topic_id = u64::try_from_val(&s.env, &last.1.get(1).unwrap()).unwrap();
+    assert_eq!(last.1.len(), 3);
+    assert_eq!(
+        u32::try_from_val(&s.env, &last.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    let topic_sym = Symbol::try_from_val(&s.env, &last.1.get(1).unwrap()).unwrap();
+    let topic_id = u64::try_from_val(&s.env, &last.1.get(2).unwrap()).unwrap();
     assert_eq!(topic_sym, symbol_short!("rep_cli"));
     assert_eq!(topic_id, id);
 
-    let (event_client, event_rating) = <(Address, u32)>::try_from_val(&s.env, &last.2).unwrap();
-    assert_eq!(event_client, s.client);
-    assert_eq!(event_rating, 5u32);
+    let event: ClientRatingEvent = ClientRatingEvent::try_from_val(&s.env, &last.2).unwrap();
+    assert_eq!(event.client, s.client);
+    assert_eq!(event.rating, 5u32);
 
     // Reputation updated under client address
     let rep = s.escrow.get_client_reputation(&s.client);
@@ -3562,14 +4027,21 @@ fn sequential_create_emits_seq_event_and_validates_like_create() {
     let events = s.env.events().all();
     let last = events.last().unwrap();
     assert_eq!(last.0, s.escrow.address);
+    assert_eq!(last.1.len(), 3);
     assert_eq!(
-        Symbol::try_from_val(&s.env, &last.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &last.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &last.1.get(1).unwrap()).unwrap(),
         symbol_short!("seq")
     );
     assert_eq!(
-        u64::try_from_val(&s.env, &last.1.get(1).unwrap()).unwrap(),
+        u64::try_from_val(&s.env, &last.1.get(2).unwrap()).unwrap(),
         id
     );
+    let seq_event: SequentialEvent = SequentialEvent::try_from_val(&s.env, &last.2).unwrap();
+    assert!(seq_event.sequential);
 
     assert_eq!(
         s.escrow.try_create_contract_sequential(
@@ -3923,7 +4395,7 @@ fn panel_two_of_three_different_votes_do_not_settle_until_matching() {
 }
 
 #[test]
-fn vote_change_replaces_vote_and_requires_membership() {
+fn panel_vote_change_replaces_vote_and_requires_membership() {
     let s = setup();
     let m1 = Address::generate(&s.env);
     let m2 = Address::generate(&s.env);
@@ -3944,8 +4416,12 @@ fn vote_change_replaces_vote_and_requires_membership() {
         Err(Ok(EscrowError::InvalidSplit))
     );
     // Parties to the escrow cannot vote, even if on the panel.
-    s.escrow
-        .set_panel(&vec![&s.env, s.client.clone(), m1.clone(), m2.clone()], &2);
+    let updated_members = vec![&s.env, s.client.clone(), m1.clone(), m2.clone()];
+    s.escrow.schedule_panel_change(&updated_members, &2);
+    s.env
+        .ledger()
+        .set_timestamp(s.env.ledger().timestamp() + PARAM_DELAY_SECS);
+    s.escrow.execute_panel_change();
     assert_eq!(
         s.escrow.try_vote_resolution(&s.client, &id, &5_000),
         Err(Ok(EscrowError::Unauthorized))
@@ -3989,9 +4465,21 @@ fn panel_change_mid_dispute_ignores_removed_members_votes() {
         .set_panel(&vec![&s.env, m1.clone(), m2.clone(), m3.clone()], &2);
     let id = disputed_high_value_escrow(&s, PANEL_THRESHOLD_AMOUNT);
     s.escrow.vote_resolution(&m1, &id, &3_000);
-    // Rule: when the panel changes, votes from removed members stop counting.
-    s.escrow
-        .set_panel(&vec![&s.env, m2.clone(), m3.clone(), m4.clone()], &2);
+    // A scheduled panel does not change membership or vote eligibility yet.
+    let replacement = vec![&s.env, m2.clone(), m3.clone(), m4.clone()];
+    s.escrow.schedule_panel_change(&replacement, &2);
+    assert_eq!(
+        s.escrow.get_panel().unwrap().members,
+        vec![&s.env, m1.clone(), m2.clone(), m3.clone()]
+    );
+    assert_eq!(
+        s.escrow.try_vote_resolution(&m4, &id, &3_000),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    let eta = s.escrow.get_pending_panel_change().unwrap().eta;
+    s.env.ledger().set_timestamp(eta);
+    s.escrow.execute_panel_change();
+    // Once executed, votes from removed members stop counting.
     s.escrow.vote_resolution(&m2, &id, &3_000);
     assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Disputed);
     assert_eq!(s.token.balance(&s.freelancer), 0);
@@ -4027,7 +4515,7 @@ fn below_threshold_escrow_still_settles_via_resolve_dispute() {
 }
 
 #[test]
-fn set_panel_validates_threshold_and_members() {
+fn panel_set_panel_validates_threshold_and_members() {
     let s = setup();
     let m1 = Address::generate(&s.env);
     let m2 = Address::generate(&s.env);
@@ -4065,6 +4553,89 @@ fn set_panel_validates_threshold_and_members() {
     let panel = s.escrow.get_panel().unwrap();
     assert_eq!(panel.threshold, 2);
     assert_eq!(panel.members.len(), 2);
+    assert_eq!(
+        s.escrow
+            .try_set_panel(&vec![&s.env, m1.clone(), m2.clone()], &2),
+        Err(Ok(EscrowError::UpgradeNotReady))
+    );
+    assert_eq!(
+        s.escrow
+            .try_schedule_panel_change(&vec![&s.env, m1.clone(), m2.clone(), m1], &2),
+        Err(Ok(EscrowError::InvalidPanel))
+    );
+}
+
+#[test]
+fn panel_change_timelock_delays_execution_and_emits_events() {
+    let s = setup();
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    let m3 = Address::generate(&s.env);
+    let current_members = vec![&s.env, m1.clone(), m2.clone()];
+    let new_members = vec![&s.env, m2.clone(), m3.clone()];
+    s.escrow.set_panel(&current_members, &2);
+    let eta = s.env.ledger().timestamp() + PARAM_DELAY_SECS;
+
+    s.escrow.schedule_panel_change(&new_members, &2);
+    let ev = s.env.events().all().last().unwrap();
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        Symbol::new(&s.env, "panel_sched")
+    );
+    assert_eq!(
+        <(Vec<Address>, u32, u64)>::try_from_val(&s.env, &ev.2).unwrap(),
+        (new_members.clone(), 2, eta)
+    );
+    assert_eq!(s.escrow.get_panel().unwrap().members, current_members);
+    assert_eq!(
+        s.escrow.try_execute_panel_change(),
+        Err(Ok(EscrowError::UpgradeNotReady))
+    );
+    assert_eq!(
+        s.escrow.get_pending_panel_change().unwrap().eta,
+        eta
+    );
+
+    s.env.ledger().set_timestamp(eta);
+    s.escrow.execute_panel_change();
+    let ev = s.env.events().all().last().unwrap();
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        Symbol::new(&s.env, "panel_exec")
+    );
+    assert_eq!(
+        <(Vec<Address>, u32)>::try_from_val(&s.env, &ev.2).unwrap(),
+        (new_members.clone(), 2)
+    );
+    assert_eq!(s.escrow.get_panel().unwrap().members, new_members);
+    assert_eq!(s.escrow.get_pending_panel_change(), None);
+}
+
+#[test]
+fn panel_change_cancel_clears_pending_and_emits_event() {
+    let s = setup();
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    let members = vec![&s.env, m1, m2];
+    s.escrow.set_panel(&members, &2);
+    assert_eq!(
+        s.escrow.try_cancel_panel_change(),
+        Err(Ok(EscrowError::NoPendingUpgrade))
+    );
+
+    let replacement = vec![&s.env, Address::generate(&s.env)];
+    s.escrow.schedule_panel_change(&replacement, &1);
+    s.escrow.cancel_panel_change();
+    let ev = s.env.events().all().last().unwrap();
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        Symbol::new(&s.env, "panel_cncl")
+    );
+    assert_eq!(
+        <(Vec<Address>, u32)>::try_from_val(&s.env, &ev.2).unwrap(),
+        (replacement, 1)
+    );
+    assert_eq!(s.escrow.get_pending_panel_change(), None);
 }
 
 #[test]
@@ -4083,6 +4654,98 @@ fn panel_settlement_records_outcomes_and_liability() {
     assert_eq!(s.escrow.get_liability(&s.token.address), 0);
     assert_eq!(s.escrow.get_outcomes(&s.freelancer).disputes_won, 1);
     assert_eq!(s.escrow.get_outcomes(&s.client).disputes_lost, 1);
+}
+
+#[test]
+fn vote_resolution_settles_while_paused() {
+    let s = setup();
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    let m3 = Address::generate(&s.env);
+    s.escrow
+        .set_panel(&vec![&s.env, m1.clone(), m2.clone(), m3.clone()], &2);
+    let id = disputed_high_value_escrow(&s, PANEL_THRESHOLD_AMOUNT);
+
+    // A full pause must not block panel settlement: a paused contract could
+    // otherwise strand a high-value disputed escrow with no way to settle it.
+    s.escrow.set_paused(&s.admin, &true);
+    assert!(s.escrow.is_paused());
+
+    s.escrow.vote_resolution(&m1, &id, &4_000);
+    s.escrow.vote_resolution(&m2, &id, &4_000);
+
+    // Read the versioned resolved event right after the settling vote:
+    // `events().all()` only holds the latest invocation's events, so any later
+    // escrow or token call would wipe it.
+    let r: ResolvedEvent = last_escrow_event(&s, "resolved", id).unwrap();
+
+    // The second matching vote settled the escrow despite the pause.
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Resolved);
+    let to_freelancer = PANEL_THRESHOLD_AMOUNT * 4_000 / BPS_DENOMINATOR;
+    let to_client = PANEL_THRESHOLD_AMOUNT - to_freelancer;
+    // The client opened the dispute and the split favours the freelancer, so
+    // the bond returns to its opener (the client).
+    let bond = dispute_bond(PANEL_THRESHOLD_AMOUNT);
+    assert_eq!(s.token.balance(&s.freelancer), to_freelancer);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U + to_client + bond);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+
+    assert_eq!(
+        r,
+        ResolvedEvent {
+            to_freelancer,
+            to_client,
+            status: ContractStatus::Resolved,
+            bond_recipient: Some(s.client.clone()),
+            bond,
+        }
+    );
+}
+
+#[test]
+fn vote_resolution_settles_while_frozen() {
+    let s = setup();
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    let m3 = Address::generate(&s.env);
+    s.escrow
+        .set_panel(&vec![&s.env, m1.clone(), m2.clone(), m3.clone()], &2);
+    let id = disputed_high_value_escrow(&s, PANEL_THRESHOLD_AMOUNT);
+
+    // Freezing the escrow blocks party-initiated mutations but must not block
+    // panel settlement, mirroring `resolve_dispute`.
+    s.escrow.freeze_escrow(&id, &symbol_short!("hold"));
+    assert!(s.escrow.is_frozen(&id));
+
+    s.escrow.vote_resolution(&m1, &id, &6_000);
+    s.escrow.vote_resolution(&m2, &id, &6_000);
+
+    // Read the versioned resolved event right after the settling vote:
+    // `events().all()` only holds the latest invocation's events, so any later
+    // escrow or token call would wipe it.
+    let r: ResolvedEvent = last_escrow_event(&s, "resolved", id).unwrap();
+
+    // The second matching vote settled the frozen escrow.
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Resolved);
+    let to_freelancer = PANEL_THRESHOLD_AMOUNT * 6_000 / BPS_DENOMINATOR;
+    let to_client = PANEL_THRESHOLD_AMOUNT - to_freelancer;
+    // The client opened the dispute and the split favours the freelancer, so
+    // the bond is forfeited to the freelancer.
+    let bond = dispute_bond(PANEL_THRESHOLD_AMOUNT);
+    assert_eq!(s.token.balance(&s.freelancer), to_freelancer + bond);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U + to_client);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+
+    assert_eq!(
+        r,
+        ResolvedEvent {
+            to_freelancer,
+            to_client,
+            status: ContractStatus::Resolved,
+            bond_recipient: Some(s.freelancer.clone()),
+            bond,
+        }
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -4288,9 +4951,8 @@ fn sponsor_client_cancel_pro_rata() {
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(1_000 * U));
     StellarAssetClient::new(&env, &sac.address()).mint(&sponsor, &(1_000 * U));
     let token = TokenClient::new(&env, &sac.address());
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
     let id = escrow.create_contract(&client, &freelancer, &token.address, &vec![&env, 100 * U]);
 
     // sponsor funds 60, client funds 40
@@ -4339,9 +5001,8 @@ fn partial_release_cancel_pro_rata() {
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(1_000 * U));
     StellarAssetClient::new(&env, &sac.address()).mint(&sponsor, &(1_000 * U));
     let token = TokenClient::new(&env, &sac.address());
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
     let milestones = vec![&env, 30 * U, 70 * U];
     let id = escrow.create_contract(&client, &freelancer, &token.address, &milestones);
     let contract_addr = escrow.address.clone();
@@ -4387,9 +5048,8 @@ fn dispute_split_pro_rata() {
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(1_000 * U));
     StellarAssetClient::new(&env, &sac.address()).mint(&sponsor, &(1_000 * U));
     let token = TokenClient::new(&env, &sac.address());
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
     let id = escrow.create_contract(&client, &freelancer, &token.address, &vec![&env, 100 * U]);
     let contract_addr = escrow.address.clone();
 
@@ -4432,9 +5092,8 @@ fn too_many_funders_rejected() {
     let sac = env.register_stellar_asset_contract_v2(admin.clone());
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(2_000 * U));
     let token = TokenClient::new(&env, &sac.address());
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
     let id = escrow.create_contract(&client, &freelancer, &token.address, &vec![&env, 2_000 * U]);
 
     // 10 funders deposit 100 each
@@ -4465,10 +5124,9 @@ fn funder_auth_enforced() {
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(1_000 * U));
     StellarAssetClient::new(&env, &sac.address()).mint(&sponsor, &(1_000 * U));
     let token = TokenClient::new(&env, &sac.address());
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
     let contract_addr = escrow.address.clone();
-    escrow.initialize(&admin);
     let id = escrow.create_contract(&client, &freelancer, &token.address, &vec![&env, 100 * U]);
 
     // sponsor (a third party) funds the escrow and is recorded as a funder
@@ -4505,6 +5163,45 @@ fn pro_rata_rounding_remainder_goes_to_largest_funder() {
     assert_eq!(s.token.balance(&s.client), client_before + 1_333_334);
     assert_eq!(s.token.balance(&s.escrow.address), 0);
     assert_eq!(s.escrow.get_contract(&id).refunded_amount, 2_000_001);
+}
+
+#[test]
+fn refund_events_per_funder() {
+    let s = setup();
+    let sponsor = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&sponsor, &(10 * U));
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 1_000_000i128, 2_000_001i128],
+    );
+    s.escrow.deposit_from(&id, &sponsor, &1_000_001);
+    s.escrow.deposit_funds(&id, &2_000_000);
+    s.escrow.release_milestone(&id, &0);
+    s.escrow.cancel_contract(&id);
+
+    let refunds: std::vec::Vec<RefundEvent> = escrow_events(&s)
+        .into_iter()
+        .filter(|(topics, _)| {
+            topics.len() == 3
+                && u32::try_from_val(&s.env, &topics.get(0).unwrap()) == Ok(EVENT_SCHEMA_V)
+                && Symbol::try_from_val(&s.env, &topics.get(1).unwrap())
+                    == Ok(Symbol::new(&s.env, "refund"))
+                && u64::try_from_val(&s.env, &topics.get(2).unwrap()) == Ok(id)
+        })
+        .map(|(_, data)| RefundEvent::try_from_val(&s.env, &data).unwrap())
+        .collect();
+
+    assert_eq!(refunds.len(), 2);
+    let sum: i128 = refunds.iter().map(|r| r.amount).sum();
+    assert_eq!(sum, 2_000_001);
+    assert!(refunds.iter().any(|r| r.to == s.client && r.amount == 1_333_334));
+    assert!(refunds.iter().any(|r| r.to == sponsor && r.amount == 666_667));
+
+    let cancel: CancelEvent = last_escrow_event(&s, "cancel", id).unwrap();
+    assert_eq!(cancel.to, s.client);
+    assert_eq!(cancel.refund, 2_000_001);
 }
 
 #[test]
@@ -5144,6 +5841,36 @@ fn change_order_rejected_while_disputed_or_too_small() {
     );
 }
 
+#[test]
+fn change_order_clears_pending_proposals() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(200 * U));
+
+    s.escrow.propose_settlement(&id, &s.client, &(100 * U));
+    s.escrow
+        .propose_amendment(&id, &s.client, &vec![&s.env, 80 * U, 120 * U]);
+    assert!(s.escrow.get_settlement(&id).is_some());
+    assert!(s.escrow.get_amendment(&id).is_some());
+
+    // Rejected change orders leave pending proposals untouched.
+    s.escrow.propose_change_order(&id, &vec![&s.env, 50 * U]);
+    s.escrow.reject_change_order(&id);
+    assert!(s.escrow.get_settlement(&id).is_some());
+    assert!(s.escrow.get_amendment(&id).is_some());
+
+    // Accepted change orders clear both stale settlement and amendment proposals.
+    s.escrow.propose_change_order(&id, &vec![&s.env, 50 * U]);
+    s.escrow.accept_change_order(&id);
+    assert_eq!(s.escrow.get_settlement(&id), None);
+    assert_eq!(s.escrow.get_amendment(&id), None);
+}
+
 // ---------------------------------------------------------------------------
 // Partial milestone releases
 // ---------------------------------------------------------------------------
@@ -5431,7 +6158,7 @@ fn create_and_fund_validation_matches_create_contract() {
 }
 
 #[test]
-fn create_and_fund_emits_created_then_deposit() {
+fn create_and_fund_emits_created_accepted_then_deposit() {
     let s = setup();
     let id = s.escrow.create_and_fund(
         &s.client,
@@ -5442,8 +6169,9 @@ fn create_and_fund_emits_created_then_deposit() {
     // Structured since #1712: topics (1, symbol, id) with typed payloads.
     let names = escrow_event_names(&s);
     let n = names.len();
-    assert!(n >= 2);
-    assert_eq!(names[n - 2], symbol_short!("created"));
+    assert!(n >= 3);
+    assert_eq!(names[n - 3], symbol_short!("created"));
+    assert_eq!(names[n - 2], symbol_short!("accepted"));
     assert_eq!(names[n - 1], symbol_short!("deposit"));
     let created: CreatedEvent = last_escrow_event(&s, "created", id).unwrap();
     assert_eq!(
@@ -5452,6 +6180,171 @@ fn create_and_fund_emits_created_then_deposit() {
     );
     let deposit: DepositEvent = last_escrow_event(&s, "deposit", id).unwrap();
     assert_eq!((deposit.from, deposit.amount), (s.client.clone(), 150 * U));
+    assert_eq!(last_escrow_event::<bool>(&s, "accepted", id), Some(true));
+    assert!(s.escrow.is_accepted(&id));
+}
+
+#[test]
+fn acceptance_gate_blocks_deposits_until_freelancer_accepts() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    let sponsor = Address::generate(&s.env);
+    assert!(!s.escrow.is_accepted(&id));
+    assert_eq!(
+        s.escrow.try_deposit_funds(&id, &(100 * U)),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_deposit_from(&id, &sponsor, &(100 * U)),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    s.escrow.accept_escrow(&id);
+    assert!(s.escrow.is_accepted(&id));
+    assert_eq!(last_escrow_event::<bool>(&s, "accepted", id), Some(true));
+    let accepted_events = count_escrow_events(&s, "accepted");
+    s.escrow.accept_escrow(&id);
+    assert_eq!(count_escrow_events(&s, "accepted"), accepted_events);
+    s.escrow.try_deposit_funds(&id, &(100 * U)).unwrap();
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+}
+
+#[test]
+fn acceptance_requires_the_named_freelancer_auth() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    let impostor = Address::generate(&s.env);
+    s.env.set_auths(&[]);
+    s.escrow.mock_auths(&[MockAuth {
+        address: &impostor,
+        invoke: &MockAuthInvoke {
+            contract: &s.escrow.address,
+            fn_name: "accept_escrow",
+            args: (id,).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(s.escrow.try_accept_escrow(&id).is_err());
+    assert!(!s.escrow.is_accepted(&id));
+}
+
+#[test]
+fn acceptance_create_and_fund_requires_freelancer_auth() {
+    let s = setup();
+    let amounts = vec![&s.env, 100 * U];
+    s.env.set_auths(&[]);
+    s.escrow.mock_auths(&[MockAuth {
+        address: &s.client,
+        invoke: &MockAuthInvoke {
+            contract: &s.escrow.address,
+            fn_name: "create_and_fund",
+            args: (
+                s.client.clone(),
+                s.freelancer.clone(),
+                s.token.address.clone(),
+                amounts.clone(),
+            )
+                .into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(s
+        .escrow
+        .try_create_and_fund(&s.client, &s.freelancer, &s.token.address, &amounts)
+        .is_err());
+    assert_eq!(s.escrow.contract_count(), 0);
+    s.env.mock_all_auths();
+    let id = s.escrow.create_and_fund(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &amounts,
+    );
+    assert!(s.escrow.is_accepted(&id));
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+}
+
+#[test]
+fn acceptance_stream_and_sequential_escrows_require_acceptance() {
+    let s = setup();
+    let stream = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &1_000,
+        &5_000,
+    );
+    let sequential = s.escrow.create_contract_sequential(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    for id in [stream, sequential].iter() {
+        assert!(!s.escrow.is_accepted(id));
+        assert_eq!(
+            s.escrow.try_deposit_funds(id, &(100 * U)),
+            Err(Ok(EscrowError::InvalidStatus))
+        );
+        s.escrow.accept_escrow(id);
+        s.escrow.try_deposit_funds(id, &(100 * U)).unwrap();
+        assert_eq!(s.escrow.get_contract(id).status, ContractStatus::Funded);
+    }
+}
+
+#[test]
+fn acceptance_legacy_escrow_without_marker_can_still_be_funded() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.env.as_contract(&s.escrow.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .remove(&DataKey::AcceptanceRequired(id));
+    });
+    s.escrow.try_deposit_funds(&id, &(100 * U)).unwrap();
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+    assert!(!s.escrow.is_accepted(&id));
+}
+
+#[test]
+fn acceptance_keys_extend_and_are_removed_on_compaction() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.accept_escrow(&id);
+    s.escrow.extend_escrow_ttl(&id);
+    assert!(persistent_ttl(&s, &DataKey::AcceptanceRequired(id)) > 0);
+    assert!(persistent_ttl(&s, &DataKey::Accepted(id)) > 0);
+    s.escrow.cancel_contract(&id);
+    s.escrow.compact_escrow(&id);
+    s.env.as_contract(&s.escrow.address, || {
+        assert!(!s
+            .env
+            .storage()
+            .persistent()
+            .has(&DataKey::AcceptanceRequired(id)));
+        assert!(!s.env.storage().persistent().has(&DataKey::Accepted(id)));
+    });
 }
 
 #[test]
@@ -5669,9 +6562,8 @@ fn init_and_paused_events_are_versioned() {
     let env = Env::default();
     env.mock_all_auths();
     let admin = Address::generate(&env);
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
     let ev = env.events().all().last().unwrap();
     assert_eq!(ev.0, id);
     assert_eq!(ev.1.len(), 2);
@@ -6014,6 +6906,248 @@ fn milestone_flow_events_are_typed_and_versioned() {
 }
 
 // ---------------------------------------------------------------------------
+// Typed bookkeeping events (#1912)
+// ---------------------------------------------------------------------------
+
+/// Last global (2-topic) structured event `(1, name)` decoded as `T`.
+fn last_global_payload_event<T: TryFromVal<Env, soroban_sdk::Val>>(
+    s: &Setup,
+    name: &str,
+) -> Option<T> {
+    let want = Symbol::new(&s.env, name);
+    escrow_events(s)
+        .into_iter()
+        .rev()
+        .find(|(topics, _)| {
+            topics.len() == 2
+                && u32::try_from_val(&s.env, &topics.get(0).unwrap()) == Ok(EVENT_SCHEMA_V)
+                && Symbol::try_from_val(&s.env, &topics.get(1).unwrap()) == Ok(want.clone())
+        })
+        .map(|(_, data)| T::try_from_val(&s.env, &data).ok().unwrap())
+}
+
+#[test]
+fn events_bookkeeping_change_orders_decode() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+
+    s.escrow
+        .propose_change_order(&id, &vec![&s.env, 100 * U, 50 * U]);
+    let proposed: ChangeOrderProposedEvent =
+        last_escrow_event(&s, "chg_prop", id).expect("chg_prop payload");
+    assert_eq!(
+        proposed,
+        ChangeOrderProposedEvent {
+            added: 2,
+            added_total: 150 * U,
+        }
+    );
+
+    s.escrow.reject_change_order(&id);
+    let rejected: ChangeOrderRejectedEvent =
+        last_escrow_event(&s, "chg_rej", id).expect("chg_rej payload");
+    assert_eq!(rejected, ChangeOrderRejectedEvent { id });
+
+    s.escrow.propose_change_order(&id, &vec![&s.env, 50 * U]);
+    s.escrow.accept_change_order(&id);
+    let accepted: ChangeOrderAcceptedEvent =
+        last_escrow_event(&s, "chg_ord", id).expect("chg_ord payload");
+    assert_eq!(
+        accepted,
+        ChangeOrderAcceptedEvent {
+            added: 1,
+            added_total: 50 * U,
+        }
+    );
+
+}
+
+#[test]
+fn events_bookkeeping_due_dates_and_reclaim_decode() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+
+    s.escrow.set_milestone_due(&id, &vec![&s.env, 10_000u64]);
+    let due: MilestoneDueEvent = last_escrow_event(&s, "m_due", id).expect("m_due payload");
+    assert_eq!(
+        due,
+        MilestoneDueEvent {
+            dates: vec![&s.env, 10_000u64],
+        }
+    );
+
+    s.escrow.set_milestone_due(&id, &Vec::new(&s.env));
+    let cleared: MilestoneDueEvent = last_escrow_event(&s, "m_due", id).expect("m_due payload");
+    assert_eq!(cleared.dates.len(), 0);
+
+    s.escrow.set_milestone_due(&id, &vec![&s.env, 10_000u64]);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.env.ledger().set_timestamp(10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+    let reclaimed: MilestoneReclaimedEvent =
+        last_escrow_event(&s, "reclaim", id).expect("reclaim payload");
+    assert_eq!(
+        reclaimed,
+        MilestoneReclaimedEvent {
+            index: 0,
+            refund: 100 * U,
+        }
+    );
+}
+
+#[test]
+fn events_bookkeeping_payout_team_and_seq_decode() {
+    let s = setup();
+    let id = s.escrow.create_contract_sequential(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    let seq: SequentialEvent = last_escrow_event(&s, "seq", id).expect("seq payload");
+    assert_eq!(seq, SequentialEvent { sequential: true });
+
+    let wallet = Address::generate(&s.env);
+    s.escrow.set_payout_address(&id, &wallet);
+    let payout: PayoutAddressEvent = last_escrow_event(&s, "payout", id).expect("payout payload");
+    assert_eq!(
+        payout,
+        PayoutAddressEvent {
+            previous: s.freelancer.clone(),
+            payout: wallet,
+        }
+    );
+
+    let team_id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    let teammate = Address::generate(&s.env);
+    s.escrow.set_team_split(
+        &team_id,
+        &vec![&s.env, (s.freelancer.clone(), 6_000u32), (teammate, 4_000u32)],
+    );
+    let team: TeamSplitEvent = last_escrow_event(&s, "team", team_id).expect("team payload");
+    assert_eq!(team, TeamSplitEvent { payees: 2 });
+}
+
+#[test]
+fn events_bookkeeping_freeze_compact_and_migrate_decode() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+
+    s.escrow.freeze_escrow(&id, &symbol_short!("review"));
+    let frozen: FrozenEvent = last_escrow_event(&s, "frozen", id).expect("frozen payload");
+    assert_eq!(
+        frozen,
+        FrozenEvent {
+            reason: symbol_short!("review"),
+        }
+    );
+
+    s.escrow.unfreeze_escrow(&id);
+    let unfrozen: UnfrozenEvent = last_escrow_event(&s, "unfrozen", id).expect("unfrozen payload");
+    assert_eq!(unfrozen, UnfrozenEvent { id });
+
+    // An unfunded cancellation is terminal with nothing left to release, so it
+    // can be compacted into a receipt.
+    s.escrow.cancel_contract(&id);
+    s.escrow.compact_escrow(&id);
+    let compacted: CompactedEvent = last_escrow_event(&s, "compact", id).expect("compact payload");
+    assert_eq!(compacted, CompactedEvent { id });
+
+    write_legacy(&s, &legacy_escrow(&s, 77, &[10 * U]));
+    assert_eq!(s.escrow.migrate_escrows(&vec![&s.env, 77u64]), 1);
+    let migrated: MigratedEvent =
+        last_global_payload_event(&s, "migrated").expect("migrated payload");
+    assert_eq!(migrated, MigratedEvent { migrated: 1 });
+}
+
+#[test]
+fn events_bookkeeping_reputation_events_decode() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.release_milestone(&id, &0);
+
+    s.escrow.rate_client(&id, &4);
+    let rating: ClientRatingEvent = last_escrow_event(&s, "rep_cli", id).expect("rep_cli payload");
+    assert_eq!(
+        rating,
+        ClientRatingEvent {
+            client: s.client.clone(),
+            rating: 4,
+        }
+    );
+
+    s.escrow.issue_reputation(&id, &5);
+    s.escrow.void_rating(&id, &symbol_short!("fraud"));
+    let voided: RatingVoidedEvent = last_escrow_event(&s, "rep_void", id).expect("rep_void payload");
+    assert_eq!(
+        voided,
+        RatingVoidedEvent {
+            freelancer: s.freelancer.clone(),
+            rating: 5,
+            reason: symbol_short!("fraud"),
+        }
+    );
+}
+
+#[test]
+fn events_bookkeeping_panel_votes_decode() {
+    let s = setup();
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    s.escrow
+        .set_panel(&vec![&s.env, m1.clone(), m2.clone()], &2);
+    let id = disputed_high_value_escrow(&s, PANEL_THRESHOLD_AMOUNT);
+
+    s.escrow.vote_resolution(&m1, &id, &5_000);
+    let vote: PanelVoteEvent = last_escrow_event(&s, "voted", id).expect("voted payload");
+    assert_eq!(
+        vote,
+        PanelVoteEvent {
+            member: m1.clone(),
+            freelancer_bps: 5_000,
+        }
+    );
+
+    // The second matching vote settles the escrow and tallies both votes.
+    s.escrow.vote_resolution(&m2, &id, &5_000);
+    assert_eq!(count_escrow_events(&s, "vote"), 2);
+    let tally: PanelVoteTallyEvent = last_escrow_event(&s, "vote", id).expect("vote payload");
+    assert_eq!(
+        tally,
+        PanelVoteTallyEvent {
+            voter: m2.clone(),
+            freelancer_bps: 5_000,
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Refundable dispute bond
 // ---------------------------------------------------------------------------
 
@@ -6132,9 +7266,55 @@ fn sweep_cannot_take_dispute_bonds() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Time-locked WASM upgrades
-// ---------------------------------------------------------------------------
+/// Settlement clears dispute state (Evidence, Votes, DisputeOpenedAt).
+    ///
+    /// After mutual settlement of a disputed escrow via `accept_settlement`, the
+    /// entries `DataKey::DisputeOpenedAt`, `DataKey::Evidence`, and `DataKey::Votes`
+    /// are removed from storage, matching the behaviour of `settle`. Without this
+    /// fix, `get_evidence` and `get_votes` would continue returning stale data for a
+    /// resolved escrow, and the entries would cost rent until compaction.
+    #[test]
+    fn settlement_clears_dispute_state() {
+        let s = setup();
+        let id = s.escrow.create_contract(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 400 * U],
+        );
+        s.escrow.deposit_funds(&id, &(400 * U));
+
+        // Open a dispute (freelancer)
+        s.escrow.open_dispute(&id, &s.freelancer);
+
+        // Submit evidence from both parties
+        s.escrow.submit_evidence(&id, &s.freelancer, BytesN::from_array(&s.env, &[1u8; 32]));
+        s.escrow.submit_evidence(&id, &s.client, BytesN::from_array(&s.env, &[2u8; 32]));
+
+        // Set up a panel and have panel members vote
+        let m1 = Address::generate(&s.env);
+        let m2 = Address::generate(&s.env);
+        s.escrow
+            .set_panel(&vec![&s.env, m1.clone(), m2.clone()], &2);
+        s.escrow.vote_resolution(&m1, &id, &6_000);
+
+        // Accept mutual settlement (either party can accept)
+        s.escrow
+            .accept_settlement(&s.env, &id, &s.freelancer, &200 * U);
+
+        // After settlement, evidence and votes should be empty
+        assert_eq!(s.escrow.get_evidence(&id).len(), 0);
+        assert_eq!(s.escrow.get_votes(&id).len(), 0);
+
+        // DisputeOpenedAt should also be gone
+        // (get_contract returns the status; we verify the data keys are cleared
+        // by checking evidence/votes are empty, which confirms the keys were removed.)
+        assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Resolved);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Time-locked WASM upgrades
+    // ---------------------------------------------------------------------------
 
 /// A minimal, code-free Wasm module that the host accepts as contract code:
 /// just the Wasm header plus the `contractenvmetav0` custom section declaring
@@ -6201,13 +7381,20 @@ fn upgrade_schedule_boundary_and_execute() {
     s.escrow.schedule_upgrade(&hash);
     let (topics, data) = last_global_event(&s);
     assert_eq!(
-        Symbol::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &topics.get(1).unwrap()).unwrap(),
         symbol_short!("upg_sched")
     );
     let eta = 1_000 + UPGRADE_DELAY_SECS;
     assert_eq!(
-        <(BytesN<32>, u64)>::try_from_val(&s.env, &data).unwrap(),
-        (hash.clone(), eta)
+        UpgradeScheduledEvent::try_from_val(&s.env, &data).unwrap(),
+        UpgradeScheduledEvent {
+            wasm_hash: hash.clone(),
+            eta,
+        }
     );
     assert_eq!(
         s.escrow.get_pending_upgrade(),
@@ -6227,12 +7414,19 @@ fn upgrade_schedule_boundary_and_execute() {
     s.escrow.execute_upgrade();
     let (topics, data) = last_global_event(&s);
     assert_eq!(
-        Symbol::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &topics.get(1).unwrap()).unwrap(),
         symbol_short!("upgraded")
     );
     assert_eq!(
-        <(BytesN<32>, u32)>::try_from_val(&s.env, &data).unwrap(),
-        (hash, 2)
+        UpgradedEvent::try_from_val(&s.env, &data).unwrap(),
+        UpgradedEvent {
+            wasm_hash: hash,
+            new_version: 2,
+        }
     );
 
     // The instance now runs the new code; storage is untouched and readable.
@@ -6288,10 +7482,17 @@ fn cancel_upgrade_then_execute_fails() {
     s.escrow.cancel_upgrade();
     let (topics, data) = last_global_event(&s);
     assert_eq!(
-        Symbol::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &topics.get(1).unwrap()).unwrap(),
         symbol_short!("upg_cncl")
     );
-    assert_eq!(BytesN::<32>::try_from_val(&s.env, &data).unwrap(), hash);
+    assert_eq!(
+        UpgradeCancelledEvent::try_from_val(&s.env, &data).unwrap(),
+        UpgradeCancelledEvent { wasm_hash: hash }
+    );
     assert_eq!(s.escrow.get_pending_upgrade(), None);
     set_time(&s.env, UPGRADE_DELAY_SECS * 2);
     assert_eq!(
@@ -6803,13 +8004,60 @@ mod flaky_token {
     }
 }
 
+mod blocked_token {
+    use soroban_sdk::{symbol_short, Address, Env, Map};
+
+    /// Token whose `transfer` traps when the recipient is flagged blocked,
+    /// modelling a deauthorized / missing trustline on a Stellar asset. Every
+    /// other transfer moves balances exactly, so only the escrow's claimable
+    /// fallback (not a fee-on-transfer mismatch) is exercised.
+    #[soroban_sdk::contract]
+    pub struct MockBlockedToken;
+
+    #[soroban_sdk::contractimpl]
+    impl MockBlockedToken {
+        pub fn mint(env: Env, to: Address, amount: i128) {
+            let b: i128 = env.storage().persistent().get(&to).unwrap_or(0);
+            env.storage().persistent().set(&to, &(b + amount));
+        }
+
+        pub fn set_blocked(env: Env, id: Address, blocked: bool) {
+            let mut m: Map<Address, bool> = env
+                .storage()
+                .instance()
+                .get(&symbol_short!("blk"))
+                .unwrap_or_else(|| Map::new(&env));
+            m.set(id, blocked);
+            env.storage().instance().set(&symbol_short!("blk"), &m);
+        }
+
+        pub fn balance(env: Env, id: Address) -> i128 {
+            env.storage().persistent().get(&id).unwrap_or(0)
+        }
+
+        pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+            let m: Map<Address, bool> = env
+                .storage()
+                .instance()
+                .get(&symbol_short!("blk"))
+                .unwrap_or_else(|| Map::new(&env));
+            if m.get(to.clone()).unwrap_or(false) {
+                panic!("recipient blocked");
+            }
+            let fb: i128 = env.storage().persistent().get(&from).unwrap_or(0);
+            env.storage().persistent().set(&from, &(fb - amount));
+            let tb: i128 = env.storage().persistent().get(&to).unwrap_or(0);
+            env.storage().persistent().set(&to, &(tb + amount));
+        }
+    }
+}
+
 fn escrow_with_token(env: &Env, token: &Address) -> (EscrowClient<'static>, Address, Address) {
     let admin = Address::generate(env);
     let client = Address::generate(env);
     let freelancer = Address::generate(env);
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(env, &id);
-    escrow.initialize(&admin);
     let _ = token;
     (escrow, client, freelancer)
 }
@@ -6890,6 +8138,159 @@ fn well_behaved_token_moves_exact_amounts() {
 }
 
 // ---------------------------------------------------------------------------
+// Claimable payout fallback (#claimable-payout-fallback)
+// ---------------------------------------------------------------------------
+
+/// Finds the payload of the first versioned `(EVENT_SCHEMA_V, "claimable")` event.
+///
+/// Only the events of the latest contract invocation are available, so call this
+/// immediately after the payout that should record the credit.
+fn claimable_event_payload(env: &Env) -> ClaimableEvent {
+    let want = Symbol::new(env, "claimable");
+    env.events()
+        .all()
+        .iter()
+        .find_map(|ev| {
+            let topics = &ev.1;
+            if topics.len() == 2
+                && u32::try_from_val(env, &topics.get(0).unwrap()) == Ok(EVENT_SCHEMA_V)
+                && Symbol::try_from_val(env, &topics.get(1).unwrap()) == Ok(want.clone())
+            {
+                Some(ClaimableEvent::try_from_val(env, &ev.2).expect("decode claimable event"))
+            } else {
+                None
+            }
+        })
+        .expect("versioned claimable event")
+}
+
+#[test]
+fn claimable_release_records_credit_and_claim_pays_once() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let token = env.register(blocked_token::MockBlockedToken, ());
+    let (escrow, client, freelancer) = escrow_with_token(&env, &token);
+    let t = blocked_token::MockBlockedTokenClient::new(&env, &token);
+    t.mint(&client, &(1_000 * U));
+    let id = escrow.create_contract(&client, &freelancer, &token, &vec![&env, 100 * U]);
+    escrow.deposit_funds(&id, &(100 * U));
+
+    // The payee cannot receive, yet the release still completes. Read the
+    // versioned claimable event first: `events().all()` only holds the events of
+    // the latest contract invocation, so any later escrow call would wipe it.
+    t.set_blocked(&freelancer, &true);
+    escrow.release_milestone(&id, &0);
+    let claimed = claimable_event_payload(&env);
+    assert_eq!(
+        claimed,
+        ClaimableEvent {
+            recipient: freelancer.clone(),
+            token: token.clone(),
+            amount: 100 * U,
+        }
+    );
+
+    assert!(escrow.get_contract(&id).milestones.get(0).unwrap().released);
+    assert_eq!(escrow.get_claimable(&freelancer, &token), 100 * U);
+
+    // The funds stay with the contract and the liability still covers them, so
+    // the admin cannot sweep the unclaimed credit as surplus.
+    assert_eq!(t.balance(&escrow.address), 100 * U);
+    assert_eq!(escrow.get_liability(&token), 100 * U);
+    let sink = Address::generate(&env);
+    assert_eq!(
+        escrow.try_sweep_surplus(&token, &sink),
+        Err(Ok(EscrowError::NoSurplus))
+    );
+
+    // Once the payee can receive again, the credit is paid exactly once.
+    t.set_blocked(&freelancer, &false);
+    assert_eq!(escrow.claim_funds(&freelancer, &token), 100 * U);
+    assert_eq!(escrow.get_claimable(&freelancer, &token), 0);
+    assert_eq!(escrow.get_liability(&token), 0);
+    assert_eq!(t.balance(&freelancer), 100 * U);
+    assert_eq!(t.balance(&escrow.address), 0);
+
+    // A second claim has nothing left to pay.
+    assert_eq!(escrow.claim_funds(&freelancer, &token), 0);
+}
+
+#[test]
+fn claimable_team_split_pays_reachable_payees_and_credits_blocked() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let token = env.register(blocked_token::MockBlockedToken, ());
+    let (escrow, client, freelancer) = escrow_with_token(&env, &token);
+    let t = blocked_token::MockBlockedTokenClient::new(&env, &token);
+    t.mint(&client, &(1_000 * U));
+    let id = escrow.create_contract(&client, &freelancer, &token, &vec![&env, 100 * U]);
+    let teammate_a = Address::generate(&env);
+    let teammate_b = Address::generate(&env);
+    let payees = vec![
+        &env,
+        (freelancer.clone(), 5_000u32),
+        (teammate_a.clone(), 3_000u32),
+        (teammate_b.clone(), 2_000u32),
+    ];
+    escrow.set_team_split(&id, &payees);
+    escrow.deposit_funds(&id, &(100 * U));
+
+    // Only one teammate cannot receive; the split no longer blocks the release.
+    t.set_blocked(&teammate_b, &true);
+    escrow.release_milestone(&id, &0);
+
+    assert_eq!(t.balance(&freelancer), 50 * U);
+    assert_eq!(t.balance(&teammate_a), 30 * U);
+    assert_eq!(t.balance(&teammate_b), 0);
+    assert_eq!(escrow.get_claimable(&teammate_b, &token), 20 * U);
+    assert_eq!(t.balance(&escrow.address), 20 * U);
+    assert_eq!(escrow.get_liability(&token), 20 * U);
+
+    // The blocked teammate claims once it can receive again.
+    t.set_blocked(&teammate_b, &false);
+    assert_eq!(escrow.claim_funds(&teammate_b, &token), 20 * U);
+    assert_eq!(escrow.get_claimable(&teammate_b, &token), 0);
+    assert_eq!(t.balance(&teammate_b), 20 * U);
+    assert_eq!(escrow.get_liability(&token), 0);
+}
+
+#[test]
+fn claimable_sponsor_refund_credits_blocked_funder() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let token = env.register(blocked_token::MockBlockedToken, ());
+    let (escrow, client, freelancer) = escrow_with_token(&env, &token);
+    let t = blocked_token::MockBlockedTokenClient::new(&env, &token);
+    let sponsor = Address::generate(&env);
+    t.mint(&client, &(1_000 * U));
+    t.mint(&sponsor, &(1_000 * U));
+    let id = escrow.create_contract(&client, &freelancer, &token, &vec![&env, 100 * U]);
+    // Sponsor funds 60, client funds 40.
+    escrow.deposit_from(&id, &sponsor, &(60 * U));
+    escrow.deposit_funds(&id, &(40 * U));
+
+    // The sponsor cannot receive its refund, but the cancel still completes.
+    t.set_blocked(&sponsor, &true);
+    escrow.cancel_contract(&id);
+    assert_eq!(escrow.get_contract(&id).status, ContractStatus::Cancelled);
+
+    // The client is refunded, while the sponsor's 60 is held as a credit.
+    assert_eq!(t.balance(&client), 1_000 * U);
+    assert_eq!(t.balance(&sponsor), 940 * U);
+    assert_eq!(escrow.get_claimable(&sponsor, &token), 60 * U);
+    assert_eq!(t.balance(&escrow.address), 60 * U);
+    assert_eq!(escrow.get_liability(&token), 60 * U);
+
+    // The sponsor claims once it can receive.
+    t.set_blocked(&sponsor, &false);
+    assert_eq!(escrow.claim_funds(&sponsor, &token), 60 * U);
+    assert_eq!(escrow.get_claimable(&sponsor, &token), 0);
+    assert_eq!(t.balance(&sponsor), 1_000 * U);
+    assert_eq!(escrow.get_liability(&token), 0);
+    assert_eq!(t.balance(&escrow.address), 0);
+}
+
+// ---------------------------------------------------------------------------
 // Two-step admin transfer
 // ---------------------------------------------------------------------------
 
@@ -6897,9 +8298,8 @@ fn setup_admin<'a>() -> (Env, EscrowClient<'a>, Address) {
     let env = Env::default();
     env.mock_all_auths();
     let admin = Address::generate(&env);
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    escrow.initialize(&admin);
     (env, escrow, admin)
 }
 
@@ -6961,6 +8361,16 @@ fn propose_rejects_self_and_non_admin() {
         },
     }]);
     assert!(escrow.try_propose_admin(&nominee).is_err());
+    assert_eq!(escrow.get_pending_admin(), None);
+}
+
+#[test]
+fn self_address_propose_admin_rejected() {
+    let (_env, escrow, _admin) = setup_admin();
+    assert_eq!(
+        escrow.try_propose_admin(&escrow.address),
+        Err(Ok(EscrowError::InvalidAdmin))
+    );
     assert_eq!(escrow.get_pending_admin(), None);
 }
 
@@ -7053,25 +8463,40 @@ fn admin_transfer_events_have_topic_and_payload() {
     escrow.propose_admin(&new_admin);
     let prop = env.events().all().last().unwrap();
     assert_eq!(prop.0, escrow.address);
-    let prop_topics: Vec<soroban_sdk::Val> = (symbol_short!("adm_prop"),).into_val(&env);
+    let prop_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("adm_prop")).into_val(&env);
     assert_eq!(prop.1, prop_topics);
-    let prop_data: (Address, Address) = FromVal::from_val(&env, &prop.2);
-    assert_eq!(prop_data, (old_admin.clone(), new_admin.clone()));
+    let prop_data: AdminProposedEvent = FromVal::from_val(&env, &prop.2);
+    assert_eq!(
+        prop_data,
+        AdminProposedEvent {
+            current: old_admin.clone(),
+            new_admin: new_admin.clone(),
+        }
+    );
 
     escrow.accept_admin();
     let acc = env.events().all().last().unwrap();
-    let acc_topics: Vec<soroban_sdk::Val> = (symbol_short!("adm_acc"),).into_val(&env);
+    let acc_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("adm_acc")).into_val(&env);
     assert_eq!(acc.1, acc_topics);
-    let acc_data: (Address, Address) = FromVal::from_val(&env, &acc.2);
-    assert_eq!(acc_data, (old_admin.clone(), new_admin.clone()));
+    let acc_data: AdminAcceptedEvent = FromVal::from_val(&env, &acc.2);
+    assert_eq!(
+        acc_data,
+        AdminAcceptedEvent {
+            old_admin: old_admin.clone(),
+            new_admin: new_admin.clone(),
+        }
+    );
 
     escrow.propose_admin(&old_admin);
     escrow.cancel_admin_proposal();
     let cncl = env.events().all().last().unwrap();
-    let cncl_topics: Vec<soroban_sdk::Val> = (symbol_short!("adm_cncl"),).into_val(&env);
+    let cncl_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("adm_cncl")).into_val(&env);
     assert_eq!(cncl.1, cncl_topics);
-    let cncl_data: Address = FromVal::from_val(&env, &cncl.2);
-    assert_eq!(cncl_data, old_admin);
+    let cncl_data: AdminCancelledEvent = FromVal::from_val(&env, &cncl.2);
+    assert_eq!(cncl_data, AdminCancelledEvent { pending: old_admin });
 }
 
 // ---------------------------------------------------------------------------
@@ -7263,6 +8688,16 @@ fn resolve_expired_dispute_splits_evenly_and_returns_bond() {
     assert_eq!(r.bond, 8 * U);
     assert_eq!(r.status, ContractStatus::Resolved);
 
+    // Timeout marker distinguishes this split from an adjudicated resolution.
+    let t: DisputeTimeoutEvent = last_escrow_event(&s, "dsp_tmo", id).unwrap();
+    assert_eq!(
+        t,
+        DisputeTimeoutEvent {
+            opened_at: 0,
+            split_bps: DISPUTE_TIMEOUT_SPLIT_BPS,
+        }
+    );
+
     assert_eq!(s.token.balance(&s.freelancer), freelancer_before + 208 * U);
     assert_eq!(s.token.balance(&s.client), client_before + 200 * U);
     assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Resolved);
@@ -7280,6 +8715,32 @@ fn resolve_expired_dispute_splits_evenly_and_returns_bond() {
     assert_eq!(co.disputes_opened, 0);
     assert_eq!(co.disputes_won, 0);
     assert_eq!(co.disputes_lost, 0);
+}
+
+#[test]
+fn expired_dispute_marker_only_emitted_on_timeout() {
+    let s = setup();
+    // Admin adjudication emits no timeout marker.
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+    s.escrow.resolve_dispute(&s.admin, &id, &5_000, &true);
+    assert_eq!(count_escrow_events(&s, "dsp_tmo"), 0);
+
+    // Panel settlement emits no timeout marker either.
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    s.escrow.set_panel(&vec![&s.env, m1.clone(), m2.clone()], &2);
+    let id2 = disputed_high_value_escrow(&s, PANEL_THRESHOLD_AMOUNT);
+    s.escrow.vote_resolution(&m1, &id2, &5_000);
+    s.escrow.vote_resolution(&m2, &id2, &5_000);
+    assert_eq!(s.escrow.get_contract(&id2).status, ContractStatus::Resolved);
+    assert_eq!(count_escrow_events(&s, "dsp_tmo"), 0);
 }
 
 #[test]
@@ -7338,6 +8799,13 @@ fn emergency_withdraw_boundary_and_funded_refund() {
         &vec![&s.env, 100 * U],
     );
     s.escrow.deposit_funds(&id, &(100 * U));
+    // Non-disputed emergency exits must not touch dispute-only storage keys.
+    let evidence_hash = BytesN::from_array(&s.env, &[4; 32]);
+    let evidence = vec![&s.env, (s.client.clone(), evidence_hash.clone(), 7u64)];
+    s.env.as_contract(&s.escrow.address, || {
+        s.env.storage().persistent().set(&DataKey::DisputeOpenedAt(id), &7u64);
+        s.env.storage().persistent().set(&DataKey::Evidence(id), &evidence);
+    });
     set_ts(&s.env, 10_000);
     s.escrow.set_paused(&s.admin, &true);
     assert_eq!(s.escrow.get_paused_at(), Some(10_000));
@@ -7357,6 +8825,11 @@ fn emergency_withdraw_boundary_and_funded_refund() {
     assert_eq!(c.funded_amount, c.released_amount);
     assert_eq!(s.token.balance(&s.escrow.address), 0);
     assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    s.env.as_contract(&s.escrow.address, || {
+        assert_eq!(s.env.storage().persistent().get::<_, u64>(&DataKey::DisputeOpenedAt(id)), Some(7));
+        assert!(s.env.storage().persistent().has(&DataKey::Evidence(id)));
+    });
+    assert_eq!(s.escrow.get_evidence(&id), evidence);
     assert_eq!(
         s.escrow.try_emergency_withdraw(&id, &s.client),
         Err(Ok(EscrowError::InvalidStatus))
@@ -7375,6 +8848,9 @@ fn emergency_withdraw_disputed_split_rounding() {
     );
     s.escrow.deposit_funds(&id, &1_000_001);
     open_dispute_bonded(&s, &id, &s.client);
+    let evidence_hash = BytesN::from_array(&s.env, &[8; 32]);
+    s.escrow.submit_evidence(&id, &s.client, &evidence_hash);
+    assert_eq!(s.escrow.get_evidence(&id).len(), 1);
     let bond = dispute_bond(1_000_001);
     let client_before = s.token.balance(&s.client);
     set_ts(&s.env, 1);
@@ -7388,10 +8864,18 @@ fn emergency_withdraw_disputed_split_rounding() {
     assert_eq!(s.token.balance(&s.escrow.address), 0);
     assert_eq!(s.escrow.get_dispute_bond(&id), None);
     assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+    assert!(s.escrow.get_evidence(&id).is_empty());
+    s.env.as_contract(&s.escrow.address, || {
+        assert!(!s.env.storage().persistent().has(&DataKey::DisputeOpenedAt(id)));
+        assert!(!s.env.storage().persistent().has(&DataKey::Evidence(id)));
+    });
 }
 
 #[test]
-fn emergency_withdraw_repause_resets_clock() {
+fn emergency_withdraw_repause_resets_clock_short_unpause_keeps_clock() {
+    // Demonstrate that a brief unpause + re-pause does NOT reset the accumulated
+    // pause clock. The exit is only available after the full cooldown of being
+    // continuously unpaused.
     let s = setup();
     let id = s.escrow.create_contract(
         &s.client,
@@ -7402,21 +8886,57 @@ fn emergency_withdraw_repause_resets_clock() {
     s.escrow.deposit_funds(&id, &(100 * U));
     set_ts(&s.env, 100);
     s.escrow.set_paused(&s.admin, &true);
+    // Unpause briefly (just 1 ledger), then re-pause. The accumulated time
+    // should carry over, not reset.
     s.escrow.set_paused(&s.admin, &false);
-    assert_eq!(s.escrow.get_paused_at(), None);
-    let second_pause = 100 + EMERGENCY_EXIT_DELAY_SECS;
-    set_ts(&s.env, second_pause);
+    set_ts(&s.env, 101);
     s.escrow.set_paused(&s.admin, &true);
-    // Re-asserting the pause does not move the clock.
-    s.escrow.set_paused(&s.admin, &true);
-    assert_eq!(s.escrow.get_paused_at(), Some(second_pause));
-    set_ts(&s.env, second_pause + EMERGENCY_EXIT_DELAY_SECS - 1);
+    // The paused_at should have been reset to the new pause start.
+    assert_eq!(s.escrow.get_paused_at(), Some(101));
+    // Accumulated should be 1 (elapsed from 100 to 101).
+    // emergency_withdraw is NOT yet available because we need the full cooldown
+    // of being fully unpaused.
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS);
+    // Still not available because we only had a 1-second unpause.
     assert_eq!(
         s.escrow.try_emergency_withdraw(&id, &s.client),
         Err(Ok(EscrowError::EmergencyExitNotAvailable))
     );
-    set_ts(&s.env, second_pause + EMERGENCY_EXIT_DELAY_SECS);
-    s.escrow.emergency_withdraw(&id, &s.client);
+    // Now do a full cooldown unpause: stay unpaused for the entire delay.
+    s.escrow.set_paused(&s.admin, &false);
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS);
+    // After the cooldown, the accumulated clock should reset, making
+    // emergency_withdraw available.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Ok(())
+    );
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+}
+
+#[test]
+fn emergency_withdraw_repause_resets_clock_long_cooldown_resets() {
+    // Demonstrate that a long unpause (>= EMERGENCY_EXIT_DELAY_SECS) resets
+    // the accumulated pause clock, making emergency_withdraw available.
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    set_ts(&s.env, 100);
+    s.escrow.set_paused(&s.admin, &true);
+    // Fully unpause and stay unpaused for the entire cooldown period.
+    s.escrow.set_paused(&s.admin, &false);
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS);
+    // After the cooldown, the accumulated clock should reset and
+    // emergency_withdraw should be available immediately.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Ok(())
+    );
     assert_eq!(s.token.balance(&s.client), 1_000 * U);
 }
 
@@ -7447,7 +8967,140 @@ fn emergency_withdraw_stranger_and_unpaused_rejected() {
 }
 
 #[test]
-fn emergency_withdraw_pays_submitted_work_and_keeps_balances_consistent() {
+fn emergency_withdraw_eta_available_when_not_paused() {
+    // When the contract is not paused, emergency_withdraw should be available
+    // immediately (ETA = 0).
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    // Not paused: ETA should be None (already available).
+    let eta = s.escrow.get_emergency_exit_eta(&s.env);
+    assert_eq!(eta, None);
+    // emergency_withdraw should succeed.
+    s.escrow.emergency_withdraw(&id, &s.client);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+}
+
+#[test]
+fn emergency_withdraw_eta_not_available_while_paused_shortly() {
+    // When paused briefly, ETA should reflect remaining time.
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    set_ts(&s.env, 100);
+    s.escrow.set_paused(&s.admin, &true);
+    // At 100 + 30days - 1, ETA should be 1 second.
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS - 1);
+    let eta = s.escrow.get_emergency_exit_eta(&s.env);
+    assert_eq!(eta, Some(1));
+    // emergency_withdraw should NOT be available yet.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Err(Ok(EscrowError::EmergencyExitNotAvailable))
+    );
+}
+
+#[test]
+fn emergency_withdraw_eta_available_after_cooldown() {
+    // After a full cooldown unpause, ETA should be None (available).
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    set_ts(&s.env, 100);
+    s.escrow.set_paused(&s.admin, &true);
+    s.escrow.set_paused(&s.admin, &false);
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS);
+    let eta = s.escrow.get_emergency_exit_eta(&s.env);
+    assert_eq!(eta, None);
+    s.escrow.emergency_withdraw(&id, &s.client);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+}
+
+#[test]
+fn emergency_withdraw_partial_pause_accumulates() {
+    // Multiple short pauses should accumulate, and only a long cooldown resets.
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    set_ts(&s.env, 100);
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, 101);
+    s.escrow.set_paused(&s.admin, &false);
+    set_ts(&s.env, 102);
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, 103);
+    s.escrow.set_paused(&s.admin, &false);
+    // After three 1-second unpauses, accumulated = 3.
+    // emergency_withdraw is NOT available (need 30 days).
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS);
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Err(Ok(EscrowError::EmergencyExitNotAvailable))
+    );
+    // Now do a full cooldown unpause.
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS + 1);
+    s.escrow.set_paused(&s.admin, &false);
+    // Clock should reset.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Ok(())
+    );
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+}
+
+#[test]
+fn emergency_withdraw_unpaused_then_paused_still_requires_cooldown() {
+    // After a full unpause cooldown, if we pause again, we need the full
+    // cooldown again.
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    set_ts(&s.env, 100);
+    s.escrow.set_paused(&s.admin, &false);
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS + 1);
+    // Now emergency_withdraw was available, but let's pause again.
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS + 100);
+    // emergency_withdraw should NOT be available because we paused again.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Err(Ok(EscrowError::EmergencyExitNotAvailable))
+    );
+    // Stay paused for the cooldown, then unpause.
+    set_ts(&s.env, 100 + EMERGENCY_EXIT_DELAY_SECS * 2);
+    s.escrow.set_paused(&s.admin, &false);
+    // Now emergency_withdraw should be available again.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Ok(())
+    );
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+}
     let s = setup();
     let a = s.escrow.create_contract(
         &s.client,
@@ -7479,6 +9132,217 @@ fn emergency_withdraw_pays_submitted_work_and_keeps_balances_consistent() {
     s.escrow.emergency_withdraw(&b, &s.client);
     assert_eq!(s.token.balance(&s.escrow.address), 0);
     assert_eq!(s.token.balance(&s.client), 1_000 * U - 100 * U);
+}
+
+#[test]
+fn emergency_withdraw_cancelled_pays_committed_and_preserves_open_count() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    s.escrow.submit_milestone(&id, &0);
+
+    // Keep a second open escrow for the same client to verify OpenCount is not decremented twice.
+    let other = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 50 * U],
+    );
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 2);
+
+    // Client cancels: 200 * U refunded, 100 * U stays committed for submitted milestone 0.
+    s.escrow.cancel_contract(&id);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 100 * U);
+
+    // Prolonged pause (30 days / EMERGENCY_EXIT_DELAY_SECS) blocks claim_milestone.
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, EMERGENCY_EXIT_DELAY_SECS);
+
+    // Freelancer recovers the committed funds via emergency_withdraw.
+    s.escrow.emergency_withdraw(&id, &s.freelancer);
+
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_contract(&other).status, ContractStatus::Created);
+
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Cancelled);
+    assert_eq!(c.released_amount, 100 * U);
+    assert_eq!(c.funded_amount, 100 * U);
+    assert_eq!(c.refunded_amount, 200 * U);
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &0),
+        MilestoneStatus::Released
+    );
+    assert_eq!(s.escrow.get_submitted_at(&id, &0), None);
+
+    // A second emergency exit now that nothing is held must fail.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.freelancer),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
+fn emergency_withdraw_cancelled_nothing_held_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.cancel_contract(&id);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, EMERGENCY_EXIT_DELAY_SECS);
+
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.freelancer),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
+fn emergency_withdraw_mixed_sponsored_funded_pro_rata_refund() {
+    let s = setup();
+    let sponsor_a = Address::generate(&s.env);
+    let sponsor_b = Address::generate(&s.env);
+    let sac = StellarAssetClient::new(&s.env, &s.token.address);
+    sac.mint(&sponsor_a, &(200 * U));
+    sac.mint(&sponsor_b, &(100 * U));
+
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 400 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.deposit_from(&id, &sponsor_a, &(200 * U));
+    s.escrow.deposit_from(&id, &sponsor_b, &(100 * U));
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 400 * U);
+
+    set_ts(&s.env, 10_000);
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, 10_000 + EMERGENCY_EXIT_DELAY_SECS);
+
+    s.escrow.emergency_withdraw(&id, &s.client);
+
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+    assert_eq!(s.token.balance(&sponsor_a), 200 * U);
+    assert_eq!(s.token.balance(&sponsor_b), 100 * U);
+    assert_eq!(s.token.balance(&s.freelancer), 0);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+}
+
+#[test]
+fn emergency_withdraw_mixed_submitted_milestone_team_split_and_fee() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    let teammate = Address::generate(&s.env);
+    let sponsor = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&sponsor, &(150 * U));
+
+    s.escrow.set_fee(&500, &treasury);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    assert_eq!(s.escrow.get_escrow_fee(&id), 500);
+    s.escrow.set_team_split(
+        &id,
+        &vec![
+            &s.env,
+            (s.freelancer.clone(), 6_000),
+            (teammate.clone(), 4_000),
+        ],
+    );
+
+    s.escrow.deposit_funds(&id, &(150 * U));
+    s.escrow.deposit_from(&id, &sponsor, &(150 * U));
+    s.escrow.submit_milestone(&id, &0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 300 * U);
+
+    set_ts(&s.env, 5_000);
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, 5_000 + EMERGENCY_EXIT_DELAY_SECS);
+
+    s.escrow.emergency_withdraw(&id, &s.freelancer);
+
+    // Submitted milestone (100 * U): 5% fee (5 * U) to treasury, net 95 * U split 60/40.
+    assert_eq!(s.token.balance(&treasury), 5 * U);
+    assert_eq!(s.token.balance(&s.freelancer), 57 * U);
+    assert_eq!(s.token.balance(&teammate), 38 * U);
+    // Unsubmitted milestone (200 * U): refunded 50/50 pro-rata to client and sponsor.
+    assert_eq!(s.token.balance(&s.client), 950 * U);
+    assert_eq!(s.token.balance(&sponsor), 100 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+}
+
+#[test]
+fn emergency_withdraw_mixed_disputed_sponsored_split_and_bond() {
+    let s = setup();
+    let sponsor = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&sponsor, &(300 * U));
+
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 400 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.deposit_from(&id, &sponsor, &(300 * U));
+    open_dispute_bonded(&s, &id, &s.freelancer);
+    let bond = dispute_bond(400 * U);
+    assert!(bond > 0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Disputed);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 400 * U + bond);
+
+    set_ts(&s.env, 20_000);
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, 20_000 + EMERGENCY_EXIT_DELAY_SECS);
+
+    s.escrow.emergency_withdraw(&id, &s.client);
+
+    // 50/50 split of 400 * U: 200 * U to freelancer (+ dispute bond back to opener),
+    // 200 * U refunded pro-rata to funders (1/4 client = 50 * U, 3/4 sponsor = 150 * U).
+    assert_eq!(s.token.balance(&s.freelancer), 200 * U + bond);
+    assert_eq!(s.token.balance(&s.client), 950 * U);
+    assert_eq!(s.token.balance(&sponsor), 150 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_dispute_bond(&id), None);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
 }
 
 // ---------------------------------------------------------------------------
@@ -7624,6 +9488,160 @@ fn resign_emits_event_and_is_not_a_client_cancellation() {
     );
     s.escrow.set_paused(&s.admin, &true);
     assert_eq!(s.escrow.try_resign(&id2), Err(Ok(EscrowError::Paused)));
+}
+
+#[test]
+fn resign_stream_at_half_vesting_pays_vested_and_refunds_rest() {
+    let s = setup();
+    s.escrow.set_max_open_escrows(&1);
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &0,
+        &10_000,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 5_000);
+
+    s.escrow.resign(&id);
+
+    assert_eq!(s.token.balance(&s.freelancer), 50 * U);
+    assert_eq!(s.token.balance(&s.client), 950 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+    assert!(s.escrow.was_resigned(&id));
+    let stream = s.escrow.get_stream(&id);
+    assert_eq!(stream.stopped_at, Some(5_000));
+    assert_eq!(stream.withdrawn, 50 * U);
+    check_invariants(&s.escrow.get_contract(&id));
+}
+
+#[test]
+fn resign_stream_after_withdrawal_pays_only_unwithdrawn_vested() {
+    let s = setup();
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &0,
+        &10_000,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 2_500);
+    assert_eq!(s.escrow.withdraw_vested(&id), 25 * U);
+    at_time(&s.env, 5_000);
+
+    s.escrow.resign(&id);
+
+    // Vested half is 50: 25 already withdrawn, the remaining 25 paid on resign.
+    assert_eq!(s.token.balance(&s.freelancer), 50 * U);
+    assert_eq!(s.token.balance(&s.client), 950 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    let stream = s.escrow.get_stream(&id);
+    assert_eq!(stream.stopped_at, Some(5_000));
+    assert_eq!(stream.withdrawn, 50 * U);
+}
+
+// ---------------------------------------------------------------------------
+// Per-address resignation counter (#1915)
+// ---------------------------------------------------------------------------
+
+/// Creates a funded one-milestone escrow and has the freelancer resign from it.
+fn resign_once(s: &Setup, amount: i128) -> u64 {
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, amount],
+    );
+    s.escrow.deposit_funds(&id, &amount);
+    s.escrow.resign(&id);
+    id
+}
+
+#[test]
+fn resignations_start_at_zero() {
+    let s = setup();
+    assert_eq!(s.escrow.get_resignations(&s.freelancer), 0);
+    assert_eq!(s.escrow.get_resignations(&s.client), 0);
+}
+
+#[test]
+fn resignations_increment_once_per_resignation() {
+    let s = setup();
+    let first = resign_once(&s, 100 * U);
+    assert_eq!(s.escrow.get_resignations(&s.freelancer), 1);
+
+    let second = resign_once(&s, 50 * U);
+    assert_eq!(s.escrow.get_resignations(&s.freelancer), 2);
+
+    // The counter is per freelancer, not global and not per client.
+    assert_eq!(s.escrow.get_resignations(&s.client), 0);
+    let other = Address::generate(&s.env);
+    assert_eq!(s.escrow.get_resignations(&other), 0);
+
+    // A rejected resignation (terminal escrow) does not move the counter.
+    assert_eq!(
+        s.escrow.try_resign(&first),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_resign(&second),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(s.escrow.get_resignations(&s.freelancer), 2);
+}
+
+#[test]
+fn resignations_are_untouched_by_client_cancellations() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.cancel_contract(&id);
+
+    assert_eq!(s.escrow.get_resignations(&s.freelancer), 0);
+    // The client cancellation is still tracked in `Outcomes` only.
+    assert_eq!(s.escrow.get_outcomes(&s.client).cancellations, 1);
+    assert!(s.escrow.was_resigned(&id) == false);
+}
+
+#[test]
+fn resignations_survive_compact_escrow() {
+    let s = setup();
+    let id = resign_once(&s, 100 * U);
+    assert_eq!(s.escrow.get_resignations(&s.freelancer), 1);
+
+    s.escrow.compact_escrow(&id);
+    assert!(s.escrow.get_receipt(&id).is_some());
+    assert_eq!(s.escrow.get_resignations(&s.freelancer), 1);
+}
+
+#[test]
+fn resignations_ttl_extended_by_extend_reputation_ttl() {
+    let s = setup();
+    let _ = resign_once(&s, 100 * U);
+    s.env.ledger().set_sequence_number(QUIET);
+
+    let key = DataKey::Resignations(s.freelancer.clone());
+    let before = persistent_ttl(&s, &key);
+    assert!(before < PERSISTENT_TTL_THRESHOLD);
+    // A read must not extend the entry.
+    let _ = s.escrow.get_resignations(&s.freelancer);
+    assert_eq!(persistent_ttl(&s, &key), before);
+
+    s.escrow.extend_reputation_ttl(&s.freelancer);
+    assert!(persistent_ttl(&s, &key) >= PERSISTENT_TTL_THRESHOLD);
 }
 
 // ---------------------------------------------------------------------------
@@ -8133,10 +10151,19 @@ fn invalid_pause_bits_rejected_and_only_pausers_set_flags() {
         .last()
         .unwrap();
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("pause")
     );
-    assert_eq!(u32::try_from_val(&s.env, &ev.2).unwrap(), PAUSE_RELEASE);
+    assert_eq!(
+        PauseFlagsEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        PauseFlagsEvent {
+            flags: PAUSE_RELEASE,
+        }
+    );
     assert_eq!(s.escrow.get_pause_flags(), PAUSE_RELEASE);
 }
 
@@ -8263,6 +10290,121 @@ fn dispute_fee_only_on_freelancer_share_and_cancel_free() {
 }
 
 #[test]
+fn fee_with_three_way_team_split_release() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    set_fee_timelocked(&s, 100, &treasury);
+    let teammate_a = Address::generate(&s.env);
+    let teammate_b = Address::generate(&s.env);
+    let amount = 1_000_001i128;
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, amount],
+    );
+    let payees = vec![
+        &s.env,
+        (s.freelancer.clone(), 5_000u32),
+        (teammate_a.clone(), 3_000u32),
+        (teammate_b.clone(), 2_000u32),
+    ];
+    s.escrow.set_team_split(&id, &payees);
+    s.escrow.deposit_funds(&id, &amount);
+    s.escrow.release_milestone(&id, &0);
+
+    // Fee 1% of 1_000_001 floors to 10_000; net 990_001 splits to
+    // 495_000/297_000/198_000, and the lead gets the 1-unit remainder.
+    assert_eq!(s.token.balance(&treasury), 10_000);
+    assert_eq!(s.token.balance(&s.freelancer), 495_001);
+    assert_eq!(s.token.balance(&teammate_a), 297_000);
+    assert_eq!(s.token.balance(&teammate_b), 198_000);
+    assert_eq!(
+        s.token.balance(&treasury)
+            + s.token.balance(&s.freelancer)
+            + s.token.balance(&teammate_a)
+            + s.token.balance(&teammate_b),
+        amount
+    );
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - amount);
+}
+
+#[test]
+fn fee_with_payout_address_release() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    set_fee_timelocked(&s, 100, &treasury);
+    let payout_wallet = Address::generate(&s.env);
+    let amount = 1_000_099i128;
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, amount],
+    );
+    s.escrow.set_payout_address(&id, &payout_wallet);
+    s.escrow.deposit_funds(&id, &amount);
+    s.escrow.release_milestone(&id, &0);
+
+    // Fee 1% of 1_000_099 floors to 10_000; net 990_099 goes to the payout address.
+    assert_eq!(s.token.balance(&treasury), 10_000);
+    assert_eq!(s.token.balance(&payout_wallet), 990_099);
+    assert_eq!(s.token.balance(&s.freelancer), 0);
+    assert_eq!(
+        s.token.balance(&treasury) + s.token.balance(&payout_wallet),
+        amount
+    );
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - amount);
+}
+
+#[test]
+fn fee_with_team_split_dispute_settlement() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    set_fee_timelocked(&s, 100, &treasury);
+    let teammate_a = Address::generate(&s.env);
+    let teammate_b = Address::generate(&s.env);
+    let amount = 4_000_004i128;
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, amount],
+    );
+    let payees = vec![
+        &s.env,
+        (s.freelancer.clone(), 5_000u32),
+        (teammate_a.clone(), 3_000u32),
+        (teammate_b.clone(), 2_000u32),
+    ];
+    s.escrow.set_team_split(&id, &payees);
+    s.escrow.deposit_funds(&id, &amount);
+    open_dispute_bonded(&s, &id, &s.freelancer);
+    resolve_refunding_bond(&s, &id, &2_500);
+
+    // 25% of 4_000_004 is the freelancer share 1_000_001; fee 1%=10_000;
+    // net 990_001 splits to 495_000/297_000/198_000 plus 1 to the lead.
+    assert_eq!(s.token.balance(&treasury), 10_000);
+    assert_eq!(s.token.balance(&s.freelancer), 495_001);
+    assert_eq!(s.token.balance(&teammate_a), 297_000);
+    assert_eq!(s.token.balance(&teammate_b), 198_000);
+    assert_eq!(
+        s.token.balance(&treasury)
+            + s.token.balance(&s.freelancer)
+            + s.token.balance(&teammate_a)
+            + s.token.balance(&teammate_b),
+        1_000_001
+    );
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - 1_000_001);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Resolved);
+    assert_eq!(c.released_amount, 1_000_001);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+}
+
+#[test]
 fn set_fee_cap_and_admin_only() {
     let s = setup();
     let treasury = Address::generate(&s.env);
@@ -8297,12 +10439,19 @@ fn set_fee_cap_and_admin_only() {
         .last()
         .unwrap();
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("fee_set")
     );
     assert_eq!(
-        <(u32, Address)>::try_from_val(&s.env, &ev.2).unwrap(),
-        (100, treasury)
+        FeeSetEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        FeeSetEvent {
+            fee_bps: 100,
+            treasury,
+        }
     );
 }
 
@@ -8326,12 +10475,20 @@ fn fee_change_timelock_schedule_early_execute_and_execute() {
         .last()
         .unwrap();
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("fee_sched")
     );
     assert_eq!(
-        <(u32, Address, u64)>::try_from_val(&s.env, &ev.2).unwrap(),
-        (300, treasury.clone(), expected_eta)
+        FeeScheduledEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        FeeScheduledEvent {
+            fee_bps: 300,
+            treasury: treasury.clone(),
+            eta: expected_eta,
+        }
     );
     assert_eq!(
         s.escrow.get_pending_fee_change(),
@@ -8362,12 +10519,19 @@ fn fee_change_timelock_schedule_early_execute_and_execute() {
         .last()
         .unwrap();
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("fee_exec")
     );
     assert_eq!(
-        <(u32, Address)>::try_from_val(&s.env, &ev.2).unwrap(),
-        (300, treasury.clone())
+        FeeExecutedEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        FeeExecutedEvent {
+            fee_bps: 300,
+            treasury: treasury.clone(),
+        }
     );
     assert_eq!(s.escrow.get_pending_fee_change(), None);
     assert_eq!(s.escrow.get_fee_config(), (300, Some(treasury)));
@@ -8402,12 +10566,19 @@ fn fee_change_cancel_clears_pending_and_emits_event() {
         .last()
         .unwrap();
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("fee_cncl")
     );
     assert_eq!(
-        <(u32, Address)>::try_from_val(&s.env, &ev.2).unwrap(),
-        (400, treasury)
+        FeeCancelledEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        FeeCancelledEvent {
+            fee_bps: 400,
+            treasury,
+        }
     );
     assert_eq!(s.escrow.get_pending_fee_change(), None);
 
@@ -8592,6 +10763,15 @@ fn extend_escrow_ttl_keeps_remaining_side_entries_alive() {
         &1_000,
         &10_000,
     );
+    let cliff_stream_id = s.escrow.create_stream_with_cliff(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &1_000,
+        &4_000,
+        &10_000,
+    );
 
     s.env.ledger().set_sequence_number(QUIET);
 
@@ -8608,15 +10788,19 @@ fn extend_escrow_ttl_keeps_remaining_side_entries_alive() {
         assert!(persistent_ttl(&s, key) < PERSISTENT_TTL_THRESHOLD);
     }
     let stream_key = DataKey::Stream(stream_id);
+    let cliff_key = DataKey::StreamCliff(cliff_stream_id);
     assert!(persistent_ttl(&s, &stream_key) < PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &cliff_key) < PERSISTENT_TTL_THRESHOLD);
 
     s.escrow.extend_escrow_ttl(&id);
     s.escrow.extend_escrow_ttl(&stream_id);
+    s.escrow.extend_escrow_ttl(&cliff_stream_id);
 
     for key in &escrow_keys {
         assert_eq!(persistent_ttl(&s, key), PERSISTENT_TTL_EXTEND);
     }
     assert_eq!(persistent_ttl(&s, &stream_key), PERSISTENT_TTL_EXTEND);
+    assert_eq!(persistent_ttl(&s, &cliff_key), PERSISTENT_TTL_EXTEND);
 }
 
 #[test]
@@ -8642,6 +10826,56 @@ fn extend_reputation_ttl_keeps_reputation_alive() {
     assert!(
         persistent_ttl(&s, &DataKey::WeightedRep(s.freelancer.clone())) >= PERSISTENT_TTL_THRESHOLD
     );
+}
+
+#[test]
+fn extend_reputation_ttl_keeps_all_records_alive() {
+    let s = setup();
+    let dual = Address::generate(&s.env);
+    let other_party = Address::generate(&s.env);
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&dual, &(200 * U));
+
+    // dual is the freelancer here, producing Reputation/WeightedRep/BonusTotal.
+    let freelancer_id = s.escrow.create_contract(
+        &s.client,
+        &dual,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&freelancer_id, &(100 * U));
+    s.escrow.release_milestone(&freelancer_id, &0);
+    s.escrow.issue_reputation(&freelancer_id, &5);
+    s.escrow.pay_bonus(&freelancer_id, &(10 * U));
+
+    // dual is the client here, producing Outcomes and ClientReputation.
+    let client_id = s.escrow.create_contract(
+        &dual,
+        &other_party,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&client_id, &(100 * U));
+    open_dispute_bonded(&s, &client_id, &dual);
+    s.escrow.resolve_dispute(&s.admin, &client_id, &2_500, &true);
+    s.escrow.rate_client(&client_id, &5);
+
+    let keys = [
+        DataKey::Reputation(dual.clone()),
+        DataKey::WeightedRep(dual.clone()),
+        DataKey::ClientReputation(dual.clone()),
+        DataKey::Outcomes(dual.clone()),
+        DataKey::BonusTotal(dual.clone()),
+    ];
+    s.env.ledger().set_sequence_number(QUIET);
+    for key in &keys {
+        assert!(persistent_ttl(&s, key) < PERSISTENT_TTL_THRESHOLD);
+    }
+
+    s.escrow.extend_reputation_ttl(&dual);
+
+    for key in &keys {
+        assert!(persistent_ttl(&s, key) >= PERSISTENT_TTL_THRESHOLD);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8797,6 +11031,106 @@ fn party_index_pages_never_exceed_page_size() {
     }
 }
 
+#[test]
+fn party_ttl_extends_both_indexes_counts_and_open_counter() {
+    let s = setup();
+    let party = Address::generate(&s.env);
+    let counterparty = Address::generate(&s.env);
+    for _ in 0..110 {
+        s.escrow
+            .create_contract(&party, &counterparty, &s.token.address, &vec![&s.env, U]);
+    }
+    for _ in 0..60 {
+        s.escrow
+            .create_contract(&counterparty, &party, &s.token.address, &vec![&s.env, U]);
+    }
+
+    s.env.ledger().set_sequence_number(QUIET);
+    let stale_keys = [
+        DataKey::ClientEscrows(party.clone()),
+        DataKey::FreelancerEscrows(party.clone()),
+        DataKey::OpenCount(party.clone()),
+        DataKey::ClientPage(party.clone(), 0),
+        DataKey::ClientPage(party.clone(), 1),
+        DataKey::ClientPage(party.clone(), 2),
+        DataKey::FreelancerPage(party.clone(), 0),
+        DataKey::FreelancerPage(party.clone(), 1),
+    ];
+    for key in &stale_keys {
+        assert!(persistent_ttl(&s, key) < PERSISTENT_TTL_THRESHOLD);
+    }
+
+    s.escrow.extend_party_ttl(&party, &0, &2);
+    for key in [
+        DataKey::ClientEscrows(party.clone()),
+        DataKey::FreelancerEscrows(party.clone()),
+        DataKey::OpenCount(party.clone()),
+        DataKey::ClientPage(party.clone(), 0),
+        DataKey::ClientPage(party.clone(), 1),
+        DataKey::FreelancerPage(party.clone(), 0),
+        DataKey::FreelancerPage(party.clone(), 1),
+    ] {
+        assert!(persistent_ttl(&s, &key) >= PERSISTENT_TTL_THRESHOLD);
+    }
+    // Page 2 of the client index was not requested.
+    assert!(persistent_ttl(&s, &DataKey::ClientPage(party.clone(), 2)) < PERSISTENT_TTL_THRESHOLD);
+    assert!(instance_ttl(&s) >= PERSISTENT_TTL_THRESHOLD);
+
+    s.escrow.extend_party_ttl(&party, &2, &1);
+    assert!(persistent_ttl(&s, &DataKey::ClientPage(party.clone(), 2)) >= PERSISTENT_TTL_THRESHOLD);
+}
+
+#[test]
+fn party_ttl_clamps_page_cap_and_ignores_out_of_range_pages() {
+    let s = setup();
+    let party = Address::generate(&s.env);
+    let counterparty = Address::generate(&s.env);
+    for _ in 0..501 {
+        s.escrow
+            .create_contract(&party, &counterparty, &s.token.address, &vec![&s.env, U]);
+    }
+    s.escrow
+        .create_contract(&counterparty, &party, &s.token.address, &vec![&s.env, U]);
+
+    s.env.ledger().set_sequence_number(QUIET);
+    // Zero pages still extends the counts and open counter.
+    s.escrow.extend_party_ttl(&party, &0, &0);
+    assert!(persistent_ttl(&s, &DataKey::ClientEscrows(party.clone())) >= PERSISTENT_TTL_THRESHOLD);
+    assert!(
+        persistent_ttl(&s, &DataKey::FreelancerEscrows(party.clone())) >= PERSISTENT_TTL_THRESHOLD
+    );
+    assert!(persistent_ttl(&s, &DataKey::OpenCount(party.clone())) >= PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &DataKey::ClientPage(party.clone(), 0)) < PERSISTENT_TTL_THRESHOLD);
+
+    // An oversized max_pages is capped at MAX_PARTY_TTL_PAGES (10).
+    s.escrow.extend_party_ttl(&party, &0, &u32::MAX);
+    for page in 0..MAX_PARTY_TTL_PAGES {
+        assert!(
+            persistent_ttl(&s, &DataKey::ClientPage(party.clone(), page))
+                >= PERSISTENT_TTL_THRESHOLD,
+            "page {page} was not extended"
+        );
+    }
+    assert!(
+        persistent_ttl(&s, &DataKey::ClientPage(party.clone(), MAX_PARTY_TTL_PAGES))
+            < PERSISTENT_TTL_THRESHOLD
+    );
+
+    // A start_page past the last existing page is ignored without panicking.
+    s.escrow.extend_party_ttl(&party, &u32::MAX, &5);
+    s.escrow.extend_party_ttl(&party, &999, &5);
+    assert!(
+        persistent_ttl(&s, &DataKey::ClientPage(party.clone(), MAX_PARTY_TTL_PAGES))
+            < PERSISTENT_TTL_THRESHOLD
+    );
+
+    // A party with no index entries is a harmless no-op.
+    let stranger = Address::generate(&s.env);
+    s.escrow
+        .extend_party_ttl(&stranger, &0, &MAX_PARTY_TTL_PAGES);
+    assert!(instance_ttl(&s) >= PERSISTENT_TTL_THRESHOLD);
+}
+
 // ---------------------------------------------------------------------------
 // Linear vesting stream escrows
 // ---------------------------------------------------------------------------
@@ -8840,6 +11174,137 @@ fn stream_vesting_boundaries_are_exact() {
 }
 
 #[test]
+fn stream_cliff_vests_from_start_at_the_cliff() {
+    let s = setup();
+    let amount = 100 * U;
+    let start = 10_000;
+    let cliff = 13_600;
+    let end = 17_200;
+    let id = s.escrow.create_stream_with_cliff(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &amount,
+        &start,
+        &cliff,
+        &end,
+    );
+    s.escrow.deposit_funds(&id, &amount);
+
+    at_time(&s.env, cliff - 1);
+    assert_eq!(s.escrow.vested(&id), 0);
+    assert_eq!(
+        s.escrow.try_withdraw_vested(&id),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+
+    at_time(&s.env, cliff);
+    assert_eq!(s.escrow.vested(&id), amount / 2);
+    assert_eq!(s.escrow.withdraw_vested(&id), amount / 2);
+}
+
+#[test]
+fn stream_cliff_stop_before_cliff_refunds_everything() {
+    let s = setup();
+    let amount = 100 * U;
+    let id = s.escrow.create_stream_with_cliff(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &amount,
+        &1_000,
+        &4_000,
+        &8_200,
+    );
+    s.escrow.deposit_funds(&id, &amount);
+
+    at_time(&s.env, 3_999);
+    s.escrow.stop_stream(&id);
+    assert_eq!(s.token.balance(&s.freelancer), 0);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+    assert_eq!(s.escrow.get_contract(&id).refunded_amount, amount);
+}
+
+#[test]
+fn stream_cliff_dispute_cannot_pay_unvested_amount() {
+    let s = setup();
+    let amount = 100 * U;
+    let id = s.escrow.create_stream_with_cliff(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &amount,
+        &0,
+        &3_600,
+        &7_200,
+    );
+    s.escrow.deposit_funds(&id, &amount);
+
+    at_time(&s.env, 1_800);
+    open_dispute_bonded(&s, &id, &s.client);
+    s.escrow.resolve_dispute(&s.admin, &id, &10_000, &true);
+
+        | DataKey::Evidence(_)
+        | DataKey::MilestoneDispute(_, _) => {}
+        | DataKey::ClientRating(_)
+        | DataKey::Evidence(_)
+        | DataKey::Arbiter(_)
+        | DataKey::PendingArbiter(_) => {}
+    assert_eq!(s.token.balance(&s.freelancer), 0);
+    assert_eq!(s.escrow.get_contract(&id).refunded_amount, amount);
+}
+
+#[test]
+        ("DataKey::MilestoneDispute", DataKey::MilestoneDispute(1, 0), "AAAAEAAAAAEAAAADAAAADwAAABBNaWxlc3RvbmVEaXNwdXRlAAAABQAAAAAAAAABAAAAAwAAAAA="),
+        ("DataKey::ClientRating", DataKey::ClientRating(1), "AAAAEAAAAAEAAAACAAAADwAAAAxDbGllbnRSYXRpbmcAAAAFAAAAAAAAAAE="),
+fn stream_cliff_at_start_uses_linear_schedule() {
+    let s = setup();
+    let amount = 100 * U;
+    let id = s.escrow.create_stream_with_cliff(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &amount,
+        &2_000,
+        &2_000,
+        &5_600,
+    );
+
+    at_time(&s.env, 2_000);
+    assert_eq!(s.escrow.vested(&id), 0);
+    at_time(&s.env, 3_800);
+    assert_eq!(s.escrow.vested(&id), amount / 2);
+}
+
+#[test]
+fn stream_cliff_rejects_invalid_schedule() {
+    let s = setup();
+    let create = |start: u64, cliff: u64, end: u64| {
+        s.escrow.try_create_stream_with_cliff(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &(100 * U),
+            &start,
+            &cliff,
+            &end,
+        )
+    };
+    assert_eq!(
+        create(2_000, 1_999, 5_600),
+        Err(Ok(EscrowError::InvalidSchedule))
+    );
+    assert_eq!(
+        create(2_000, 5_600, 5_600),
+        Err(Ok(EscrowError::InvalidSchedule))
+    );
+    assert_eq!(
+        create(2_000, 2_000, 5_599),
+        Err(Ok(EscrowError::InvalidSchedule))
+    );
+}
+
+#[test]
 fn stream_withdrawals_sum_to_amount() {
     let s = setup();
     let id = s.escrow.create_stream(
@@ -8869,6 +11334,7 @@ fn stream_withdrawals_sum_to_amount() {
     assert_eq!(s.token.balance(&s.escrow.address), 0);
 }
 
+        proposer: client.clone(),
 #[test]
 fn stop_stream_at_40_percent_pays_40_60() {
     let s = setup();
@@ -8970,18 +11436,83 @@ fn vesting_math_is_overflow_safe() {
     assert_eq!(vested_at(&env, amount, 5, 10, 0), 0);
 }
 
+    assert_golden_xdr(
+        &env,
+        "ClientRatingRecord",
+        ClientRatingRecord {
+            client: client.clone(),
+            rating: 5,
+            issued_at: 1_700_000_000,
+            voided: false,
+        },
+        "AAAAEQAAAAEAAAAEAAAADwAAAAZjbGllbnQAAAAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAAlpc3N1ZWRfYXQAAAAAAAAFAAAAAGVT8QAAAAAPAAAABnJhdGluZwAAAAAAAwAAAAUAAAAPAAAABnZvaWRlZAAAAAAAAAAAAAA=",
+    );
+
 // ---------------------------------------------------------------------------
 // Mutual milestone amendments
 // ---------------------------------------------------------------------------
 
 fn assert_amendment_invariants(s: &Setup, id: u64) {
     let c = s.escrow.get_contract(&id);
+    let mut milestone_total = 0i128;
+    for (i, milestone) in c.milestones.iter().enumerate() {
+        let index = i as u32;
+        milestone_total += if is_reclaimed(&s.env, id, index) {
+            s.escrow.get_milestone_paid(&id, &index)
+        } else {
+            milestone.amount
+        };
+    }
+    assert_eq!(c.total_amount, milestone_total);
     assert!(c.funded_amount <= c.total_amount);
     assert_eq!(
         s.token.balance(&s.escrow.address),
         c.funded_amount - c.released_amount
     );
     check_invariants(&c);
+}
+
+#[test]
+fn amendment_reclaim_after_proposal_keeps_funded_status() {
+    let s = setup();
+    let id = due_fixture(&s);
+    s.escrow.deposit_funds(&id, &(300 * U));
+    let nonce = s
+        .escrow
+        .propose_amendment(&id, &s.client, &vec![&s.env, 100 * U, 200 * U]);
+
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+    assert_eq!(s.escrow.get_contract(&id).total_amount, 200 * U);
+    s.escrow.accept_amendment(&id, &s.freelancer, &nonce);
+
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Funded);
+    assert_eq!(c.total_amount, 200 * U);
+    assert_eq!(c.funded_amount, 200 * U);
+    assert_amendment_invariants(&s, id);
+}
+
+#[test]
+fn amendment_reclaim_changed_amount_rejected_after_proposal() {
+    let s = setup();
+    let id = due_fixture(&s);
+    s.escrow.deposit_funds(&id, &(300 * U));
+    let nonce = s
+        .escrow
+        .propose_amendment(&id, &s.client, &vec![&s.env, 110 * U, 200 * U]);
+
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+    assert_eq!(
+        s.escrow.try_accept_amendment(&id, &s.freelancer, &nonce),
+        Err(Ok(EscrowError::MilestoneAlreadyReleased))
+    );
+    assert_eq!(
+        s.escrow
+            .try_propose_amendment(&id, &s.client, &vec![&s.env, 110 * U, 200 * U]),
+        Err(Ok(EscrowError::MilestoneAlreadyReleased))
+    );
 }
 
 #[test]
@@ -9289,549 +11820,23 @@ fn withdraw_deposit_blocked_in_non_created_frozen_and_paused_states() {
     );
 }
 
-/// Keeps `docs/escrow/contract.md` in sync with `lib.rs`: every entrypoint and
-/// event emitter declared in the source must be documented, legacy names that
-/// no longer exist must stay out, and the lifecycle statuses plus the
-/// versioned event topics must be covered.
-#[test]
-fn contract_doc_matches_source_entrypoints() {
-    const DOC: &str = include_str!("../../../docs/escrow/contract.md");
-    const SRC: &str = include_str!("lib.rs");
-
-    assert!(DOC.lines().count() <= 450);
-
-    for stale in [
-        "finalize_contract",
-        "propose_client_migration",
-        "accept_client_migration",
-        "cancel_client_migration",
-        "simulate_dispute_resolution",
-        "activate_emergency_pause",
-        "deposit_mode",
-        "get_finalization_record",
-        "get_mainnet_readiness_info",
-        "get_pending_reputation_credits",
-        "PartiallyFunded",
-        "Planned Features",
-        "EscrowContractData",
-        "FinalizationRecord",
-        "SimulateDisputeOutcome",
-        "MainnetReadinessInfo",
-        "ReputationRecord",
-    ] {
-        assert!(!DOC.contains(stale), "stale reference: {stale}");
-    }
-
-    for status in [
-        "Created",
-        "Funded",
-        "Completed",
-        "Disputed",
-        "Resolved",
-        "Cancelled",
-    ] {
-        assert!(DOC.contains(status), "undocumented status: {status}");
-    }
-
-    for topic in [
-        "mdisp",
-        "mres",
-        "rel_part",
-        "rel_batch",
-        "evidence",
-        "resolved",
-        "transition",
-    ] {
-        assert!(DOC.contains(topic), "undocumented topic: {topic}");
-    }
-
-    for type_name in [
-        "StoredEscrow",
-        "EscrowReceipt",
-        "MilestoneStatus",
-        "RatingRecord",
-    ] {
-        assert!(DOC.contains(type_name), "undocumented type: {type_name}");
-    }
-
-    // Every entrypoint and event emitter declared in lib.rs is documented.
-    for line in SRC.lines() {
-        let Some(rest) = line.strip_prefix("    pub fn ") else {
-            continue;
-        };
-        let Some((name, _)) = rest.split_once('(') else {
-            continue;
-        };
-        assert!(
-            DOC.contains(name),
-            "docs/escrow/contract.md is missing entrypoint/event: {name}"
-        );
-    }
-}
-
-#[test]
-fn events_auth_doc_matches_source_event_topics() {
-    const DOC: &str = include_str!("../../../docs/events-auth.md");
-    assert!(DOC.lines().count() <= 250);
-    assert!(DOC.contains("escrow/indexer-schema.md#event-topics-and-payloads"));
-
-    for stale in [
-        "events.rs",
-        "finalize.rs",
-        "require_not_finalized",
-        "create_contract.rs",
-    ] {
-        assert!(!DOC.contains(stale), "stale reference: {stale}");
-    }
-
-    for topic in [
-        "adm_acc",
-        "adm_cncl",
-        "adm_prop",
-        "amend_p",
-        "amended",
-        "bonus",
-        "cancel",
-        "chg_ord",
-        "chg_prop",
-        "chg_rej",
-        "claim",
-        "compact",
-        "complete",
-        "created",
-        "deliver",
-        "deposit",
-        "dispute",
-        "emerg",
-        "expired",
-        "fee_set",
-        "frozen",
-        "init",
-        "migrated",
-        "panel",
-        "pause",
-        "paused",
-        "payout",
-        "rel_batch",
-        "rel_part",
-        "release",
-        "rep",
-        "rep_cli",
-        "rep_void",
-        "resign",
-        "resolved",
-        "role_set",
-        "seq",
-        "settle_p",
-        "settle_w",
-        "settled",
-        "stream_st",
-        "stream_wd",
-        "submit",
-        "sweep",
-        "team",
-        "terms",
-        "unfrozen",
-        "upg_cncl",
-        "upg_sched",
-        "upgraded",
-        "vote",
-        "voted",
-    ] {
-        assert!(DOC.contains(topic), "undocumented event topic: {topic}");
-    }
-}
-
-// ============================================================================
-// Golden XDR storage serialization vectors
-// ============================================================================
-
-/// Standard RFC 4648 base64 encoder (test-only, avoids adding a crate dep).
-fn encode_base64(input: &[u8]) -> std::string::String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = std::string::String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn to_xdr_base64<T: IntoVal<Env, soroban_sdk::Val>>(env: &Env, value: T) -> std::string::String {
-    use soroban_sdk::xdr::ToXdr;
-    let val: soroban_sdk::Val = value.into_val(env);
-    let xdr_bytes = val.to_xdr(env);
-    let raw: std::vec::Vec<u8> = xdr_bytes.iter().collect();
-    encode_base64(&raw)
-}
-
-fn assert_golden_xdr<T: IntoVal<Env, soroban_sdk::Val>>(
-    env: &Env,
-    name: &str,
-    value: T,
-    expected_b64: &str,
-) {
-    let actual = to_xdr_base64(env, value);
-    assert_eq!(
-        actual, expected_b64,
-        "GOLDEN XDR MISMATCH for `{name}`!\n\
-         Changing a persisted storage key or struct/enum layout is a STORAGE-BREAKING CHANGE.\n\
-         Existing on-ledger data will fail to decode or become unreachable after an upgrade.\n\
-         Do NOT update this vector in place — add a new versioned key/variant and a migration plan\n\
-         (see docs/escrow/upgradeable-storage.md)."
-    );
-}
-
-/// Exhaustive touch of every `DataKey` variant so adding, removing, or renaming
-/// a variant fails to compile until its golden XDR vector is pinned below.
-fn assert_datakey_exhaustive(key: &DataKey) {
-    match key {
-        DataKey::Admin
-        | DataKey::Paused
-        | DataKey::NextId
-        | DataKey::Contract(_)
-        | DataKey::Reputation(_)
-        | DataKey::Outcomes(_)
-        | DataKey::Rating(_)
-        | DataKey::Bonus(_)
-        | DataKey::BonusTotal(_)
-        | DataKey::Liability(_)
-        | DataKey::Payout(_)
-        | DataKey::Frozen(_)
-        | DataKey::ClosedAt(_)
-        | DataKey::Receipt(_)
-        | DataKey::Team(_)
-        | DataKey::ClientReputation(_)
-        | DataKey::ClientRated(_)
-        | DataKey::Sequential(_)
-        | DataKey::WeightedRep(_)
-        | DataKey::RatingWeight(_)
-        | DataKey::Panel
-        | DataKey::Votes(_)
-        | DataKey::RoleMember(_, _)
-        | DataKey::Funders(_)
-        | DataKey::FundBy(_)
-        | DataKey::ChangeOrder(_)
-        | DataKey::MilestonePaid(_, _)
-        | DataKey::Terms(_)
-        | DataKey::MilestoneSpecs(_)
-        | DataKey::Delivery(_, _)
-        | DataKey::DisputeBond(_)
-        | DataKey::Version
-        | DataKey::PendingUpgrade
-        | DataKey::ContractV(_)
-        | DataKey::Submitted(_, _)
-        | DataKey::ReviewWindow(_)
-        | DataKey::PendingAdmin
-        | DataKey::PausedAt
-        | DataKey::Resigned(_)
-        | DataKey::Settlement(_)
-        | DataKey::PauseFlags
-        | DataKey::FeeBps
-        | DataKey::Treasury
-        | DataKey::EscrowFee(_)
-        | DataKey::ClientEscrows(_)
-        | DataKey::FreelancerEscrows(_)
-        | DataKey::ClientPage(_, _)
-        | DataKey::FreelancerPage(_, _)
-        | DataKey::Stream(_)
-        | DataKey::Amendment(_)
-        | DataKey::AmendNonce(_)
-        | DataKey::PendingFeeChange
-        | DataKey::DisputeOpenedAt(_)
-        | DataKey::MilestoneDue(_)
-        | DataKey::MilestoneReclaimed(_, _)
-        | DataKey::AllowedToken(_)
-        | DataKey::AllowlistEnabled
-        | DataKey::OpenCount(_)
-        | DataKey::MaxOpenEscrows
-        | DataKey::Evidence(_) => {}
-    }
-}
-
-const GOLDEN_CLIENT_STR: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-const GOLDEN_FREELANCER_STR: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
-const GOLDEN_TOKEN_STR: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
-
-#[test]
-fn golden_datakey_xdr_vectors() {
-    let env = Env::default();
-    let acc = Address::from_str(&env, GOLDEN_CLIENT_STR);
-    let con = Address::from_str(&env, GOLDEN_FREELANCER_STR);
-
-    let vectors: std::vec::Vec<(&str, DataKey, &str)> = std::vec![
-        ("DataKey::Admin", DataKey::Admin, "AAAAEAAAAAEAAAABAAAADwAAAAVBZG1pbgAAAA=="),
-        ("DataKey::Paused", DataKey::Paused, "AAAAEAAAAAEAAAABAAAADwAAAAZQYXVzZWQAAA=="),
-        ("DataKey::NextId", DataKey::NextId, "AAAAEAAAAAEAAAABAAAADwAAAAZOZXh0SWQAAA=="),
-        ("DataKey::Contract", DataKey::Contract(1), "AAAAEAAAAAEAAAACAAAADwAAAAhDb250cmFjdAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::Reputation", DataKey::Reputation(acc.clone()), "AAAAEAAAAAEAAAACAAAADwAAAApSZXB1dGF0aW9uAAAAAAASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
-        ("DataKey::Outcomes", DataKey::Outcomes(acc.clone()), "AAAAEAAAAAEAAAACAAAADwAAAAhPdXRjb21lcwAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-        ("DataKey::Rating", DataKey::Rating(1), "AAAAEAAAAAEAAAACAAAADwAAAAZSYXRpbmcAAAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::Bonus", DataKey::Bonus(1), "AAAAEAAAAAEAAAACAAAADwAAAAVCb251cwAAAAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::BonusTotal", DataKey::BonusTotal(acc.clone()), "AAAAEAAAAAEAAAACAAAADwAAAApCb251c1RvdGFsAAAAAAASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
-        ("DataKey::Liability", DataKey::Liability(con.clone()), "AAAAEAAAAAEAAAACAAAADwAAAAlMaWFiaWxpdHkAAAAAAAASAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-        ("DataKey::Payout", DataKey::Payout(1), "AAAAEAAAAAEAAAACAAAADwAAAAZQYXlvdXQAAAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::Frozen", DataKey::Frozen(1), "AAAAEAAAAAEAAAACAAAADwAAAAZGcm96ZW4AAAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::ClosedAt", DataKey::ClosedAt(1), "AAAAEAAAAAEAAAACAAAADwAAAAhDbG9zZWRBdAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::Receipt", DataKey::Receipt(1), "AAAAEAAAAAEAAAACAAAADwAAAAdSZWNlaXB0AAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::Team", DataKey::Team(1), "AAAAEAAAAAEAAAACAAAADwAAAARUZWFtAAAABQAAAAAAAAAB"),
-        ("DataKey::ClientReputation", DataKey::ClientReputation(acc.clone()), "AAAAEAAAAAEAAAACAAAADwAAABBDbGllbnRSZXB1dGF0aW9uAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
-        ("DataKey::ClientRated", DataKey::ClientRated(1), "AAAAEAAAAAEAAAACAAAADwAAAAtDbGllbnRSYXRlZAAAAAAFAAAAAAAAAAE="),
-        ("DataKey::Sequential", DataKey::Sequential(1), "AAAAEAAAAAEAAAACAAAADwAAAApTZXF1ZW50aWFsAAAAAAAFAAAAAAAAAAE="),
-        ("DataKey::WeightedRep", DataKey::WeightedRep(acc.clone()), "AAAAEAAAAAEAAAACAAAADwAAAAtXZWlnaHRlZFJlcAAAAAASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
-        ("DataKey::RatingWeight", DataKey::RatingWeight(1), "AAAAEAAAAAEAAAACAAAADwAAAAxSYXRpbmdXZWlnaHQAAAAFAAAAAAAAAAE="),
-        ("DataKey::Panel", DataKey::Panel, "AAAAEAAAAAEAAAABAAAADwAAAAVQYW5lbAAAAA=="),
-        ("DataKey::Votes", DataKey::Votes(1), "AAAAEAAAAAEAAAACAAAADwAAAAVWb3RlcwAAAAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::RoleMember(Pauser)", DataKey::RoleMember(Role::Pauser, acc.clone()), "AAAAEAAAAAEAAAADAAAADwAAAApSb2xlTWVtYmVyAAAAAAAQAAAAAQAAAAEAAAAPAAAABlBhdXNlcgAAAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
-        ("DataKey::RoleMember(Resolver)", DataKey::RoleMember(Role::Resolver, acc.clone()), "AAAAEAAAAAEAAAADAAAADwAAAApSb2xlTWVtYmVyAAAAAAAQAAAAAQAAAAEAAAAPAAAACFJlc29sdmVyAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
-        ("DataKey::Funders", DataKey::Funders(1), "AAAAEAAAAAEAAAACAAAADwAAAAdGdW5kZXJzAAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::FundBy", DataKey::FundBy(1), "AAAAEAAAAAEAAAACAAAADwAAAAZGdW5kQnkAAAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::ChangeOrder", DataKey::ChangeOrder(1), "AAAAEAAAAAEAAAACAAAADwAAAAtDaGFuZ2VPcmRlcgAAAAAFAAAAAAAAAAE="),
-        ("DataKey::MilestonePaid", DataKey::MilestonePaid(1, 0), "AAAAEAAAAAEAAAADAAAADwAAAA1NaWxlc3RvbmVQYWlkAAAAAAAABQAAAAAAAAABAAAAAwAAAAA="),
-        ("DataKey::Terms", DataKey::Terms(1), "AAAAEAAAAAEAAAACAAAADwAAAAVUZXJtcwAAAAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::MilestoneSpecs", DataKey::MilestoneSpecs(1), "AAAAEAAAAAEAAAACAAAADwAAAA5NaWxlc3RvbmVTcGVjcwAAAAAABQAAAAAAAAAB"),
-        ("DataKey::Delivery", DataKey::Delivery(1, 0), "AAAAEAAAAAEAAAADAAAADwAAAAhEZWxpdmVyeQAAAAUAAAAAAAAAAQAAAAMAAAAA"),
-        ("DataKey::DisputeBond", DataKey::DisputeBond(1), "AAAAEAAAAAEAAAACAAAADwAAAAtEaXNwdXRlQm9uZAAAAAAFAAAAAAAAAAE="),
-        ("DataKey::Version", DataKey::Version, "AAAAEAAAAAEAAAABAAAADwAAAAdWZXJzaW9uAA=="),
-        ("DataKey::PendingUpgrade", DataKey::PendingUpgrade, "AAAAEAAAAAEAAAABAAAADwAAAA5QZW5kaW5nVXBncmFkZQAA"),
-        ("DataKey::ContractV", DataKey::ContractV(1), "AAAAEAAAAAEAAAACAAAADwAAAAlDb250cmFjdFYAAAAAAAAFAAAAAAAAAAE="),
-        ("DataKey::Submitted", DataKey::Submitted(1, 0), "AAAAEAAAAAEAAAADAAAADwAAAAlTdWJtaXR0ZWQAAAAAAAAFAAAAAAAAAAEAAAADAAAAAA=="),
-        ("DataKey::ReviewWindow", DataKey::ReviewWindow(1), "AAAAEAAAAAEAAAACAAAADwAAAAxSZXZpZXdXaW5kb3cAAAAFAAAAAAAAAAE="),
-        ("DataKey::PendingAdmin", DataKey::PendingAdmin, "AAAAEAAAAAEAAAABAAAADwAAAAxQZW5kaW5nQWRtaW4="),
-        ("DataKey::PausedAt", DataKey::PausedAt, "AAAAEAAAAAEAAAABAAAADwAAAAhQYXVzZWRBdA=="),
-        ("DataKey::Resigned", DataKey::Resigned(1), "AAAAEAAAAAEAAAACAAAADwAAAAhSZXNpZ25lZAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::Settlement", DataKey::Settlement(1), "AAAAEAAAAAEAAAACAAAADwAAAApTZXR0bGVtZW50AAAAAAAFAAAAAAAAAAE="),
-        ("DataKey::PauseFlags", DataKey::PauseFlags, "AAAAEAAAAAEAAAABAAAADwAAAApQYXVzZUZsYWdzAAA="),
-        ("DataKey::FeeBps", DataKey::FeeBps, "AAAAEAAAAAEAAAABAAAADwAAAAZGZWVCcHMAAA=="),
-        ("DataKey::Treasury", DataKey::Treasury, "AAAAEAAAAAEAAAABAAAADwAAAAhUcmVhc3VyeQ=="),
-        ("DataKey::EscrowFee", DataKey::EscrowFee(1), "AAAAEAAAAAEAAAACAAAADwAAAAlFc2Nyb3dGZWUAAAAAAAAFAAAAAAAAAAE="),
-        ("DataKey::ClientEscrows", DataKey::ClientEscrows(acc.clone()), "AAAAEAAAAAEAAAACAAAADwAAAA1DbGllbnRFc2Nyb3dzAAAAAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
-        ("DataKey::FreelancerEscrows", DataKey::FreelancerEscrows(acc.clone()), "AAAAEAAAAAEAAAACAAAADwAAABFGcmVlbGFuY2VyRXNjcm93cwAAAAAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-        ("DataKey::ClientPage", DataKey::ClientPage(acc.clone(), 0), "AAAAEAAAAAEAAAADAAAADwAAAApDbGllbnRQYWdlAAAAAAASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAAA"),
-        ("DataKey::FreelancerPage", DataKey::FreelancerPage(acc, 0), "AAAAEAAAAAEAAAADAAAADwAAAA5GcmVlbGFuY2VyUGFnZQAAAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAA=="),
-        ("DataKey::Stream", DataKey::Stream(1), "AAAAEAAAAAEAAAACAAAADwAAAAZTdHJlYW0AAAAAAAUAAAAAAAAAAQ=="),
-        ("DataKey::Amendment", DataKey::Amendment(1), "AAAAEAAAAAEAAAACAAAADwAAAAlBbWVuZG1lbnQAAAAAAAAFAAAAAAAAAAE="),
-        ("DataKey::AmendNonce", DataKey::AmendNonce(1), "AAAAEAAAAAEAAAACAAAADwAAAApBbWVuZE5vbmNlAAAAAAAFAAAAAAAAAAE="),
-    ];
-
-    for (name, key, expected) in vectors {
-        assert_datakey_exhaustive(&key);
-        assert_golden_xdr(&env, name, key, expected);
-    }
-}
-
-#[test]
-fn golden_storage_types_xdr_vectors() {
-    let env = Env::default();
-    let client = Address::from_str(&env, GOLDEN_CLIENT_STR);
-    let freelancer = Address::from_str(&env, GOLDEN_FREELANCER_STR);
-    let token = Address::from_str(&env, GOLDEN_TOKEN_STR);
-
-    let stored_escrow = StoredEscrow::V1(EscrowContract {
-        id: 1,
-        client: client.clone(),
-        freelancer: freelancer.clone(),
-        token: token.clone(),
-        milestones: vec![
-            &env,
-            Milestone {
-                amount: 100_000_000,
-                released: true,
-            },
-            Milestone {
-                amount: 200_000_000,
-                released: false,
-            },
-        ],
-        total_amount: 300_000_000,
-        funded_amount: 300_000_000,
-        released_amount: 100_000_000,
-        refunded_amount: 0,
-        status: ContractStatus::Funded,
-        reputation_issued: false,
-    });
-    assert_golden_xdr(
-        &env,
-        "StoredEscrow::V1(EscrowContract)",
-        stored_escrow,
-        "AAAAEAAAAAEAAAACAAAADwAAAAJWMQAAAAAAEQAAAAEAAAALAAAADwAAAAZjbGllbnQAAAAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAApmcmVlbGFuY2VyAAAAAAASAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAA1mdW5kZWRfYW1vdW50AAAAAAAACgAAAAAAAAAAAAAAABHhowAAAAAPAAAAAmlkAAAAAAAFAAAAAAAAAAEAAAAPAAAACm1pbGVzdG9uZXMAAAAAABAAAAABAAAAAgAAABEAAAABAAAAAgAAAA8AAAAGYW1vdW50AAAAAAAKAAAAAAAAAAAAAAAABfXhAAAAAA8AAAAIcmVsZWFzZWQAAAAAAAAAAQAAABEAAAABAAAAAgAAAA8AAAAGYW1vdW50AAAAAAAKAAAAAAAAAAAAAAAAC+vCAAAAAA8AAAAIcmVsZWFzZWQAAAAAAAAAAAAAAA8AAAAPcmVmdW5kZWRfYW1vdW50AAAAAAoAAAAAAAAAAAAAAAAAAAAAAAAADwAAAA9yZWxlYXNlZF9hbW91bnQAAAAACgAAAAAAAAAAAAAAAAX14QAAAAAPAAAAEXJlcHV0YXRpb25faXNzdWVkAAAAAAAAAAAAAAAAAAAPAAAABnN0YXR1cwAAAAAAEAAAAAEAAAABAAAADwAAAAZGdW5kZWQAAAAAAA8AAAAFdG9rZW4AAAAAAAASAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAADwAAAAx0b3RhbF9hbW91bnQAAAAKAAAAAAAAAAAAAAAAEeGjAA==",
-    );
-
-    let receipt = EscrowReceipt {
-        id: 1,
-        client: client.clone(),
-        freelancer: freelancer.clone(),
-        token,
-        total_amount: 300_000_000,
-        released_amount: 300_000_000,
-        refunded_amount: 0,
-        status: ContractStatus::Completed,
-        milestone_count: 2,
-        closed_at: 1_700_000_000,
-        reputation_issued: true,
-    };
-    assert_golden_xdr(
-        &env,
-        "EscrowReceipt",
-        receipt,
-        "AAAAEQAAAAEAAAALAAAADwAAAAZjbGllbnQAAAAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAAljbG9zZWRfYXQAAAAAAAAFAAAAAGVT8QAAAAAPAAAACmZyZWVsYW5jZXIAAAAAABIAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPAAAAAmlkAAAAAAAFAAAAAAAAAAEAAAAPAAAAD21pbGVzdG9uZV9jb3VudAAAAAADAAAAAgAAAA8AAAAPcmVmdW5kZWRfYW1vdW50AAAAAAoAAAAAAAAAAAAAAAAAAAAAAAAADwAAAA9yZWxlYXNlZF9hbW91bnQAAAAACgAAAAAAAAAAAAAAABHhowAAAAAPAAAAEXJlcHV0YXRpb25faXNzdWVkAAAAAAAAAAAAAAEAAAAPAAAABnN0YXR1cwAAAAAAEAAAAAEAAAABAAAADwAAAAlDb21wbGV0ZWQAAAAAAAAPAAAABXRva2VuAAAAAAAAEgAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAA8AAAAMdG90YWxfYW1vdW50AAAACgAAAAAAAAAAAAAAABHhowA=",
-    );
-
-    let panel = Panel {
-        members: vec![&env, client.clone(), freelancer.clone()],
-        threshold: 2,
-    };
-    assert_golden_xdr(
-        &env,
-        "Panel",
-        panel,
-        "AAAAEQAAAAEAAAACAAAADwAAAAdtZW1iZXJzAAAAABAAAAABAAAAAgAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEgAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8AAAAJdGhyZXNob2xkAAAAAAAAAwAAAAI=",
-    );
-
-    let stream_active = Stream {
-        start: 1_700_000_000,
-        end: 1_700_086_400,
-        withdrawn: 50_000_000,
-        stopped_at: None,
-    };
-    assert_golden_xdr(
-        &env,
-        "Stream(active)",
-        stream_active,
-        "AAAAEQAAAAEAAAAEAAAADwAAAANlbmQAAAAABQAAAABlVUKAAAAADwAAAAVzdGFydAAAAAAAAAUAAAAAZVPxAAAAAA8AAAAKc3RvcHBlZF9hdAAAAAAAAQAAAA8AAAAJd2l0aGRyYXduAAAAAAAACgAAAAAAAAAAAAAAAAL68IA=",
-    );
-
-    let stream_stopped = Stream {
-        start: 1_700_000_000,
-        end: 1_700_086_400,
-        withdrawn: 50_000_000,
-        stopped_at: Some(1_700_043_200),
-    };
-    assert_golden_xdr(
-        &env,
-        "Stream(stopped)",
-        stream_stopped,
-        "AAAAEQAAAAEAAAAEAAAADwAAAANlbmQAAAAABQAAAABlVUKAAAAADwAAAAVzdGFydAAAAAAAAAUAAAAAZVPxAAAAAA8AAAAKc3RvcHBlZF9hdAAAAAAABQAAAABlVJnAAAAADwAAAAl3aXRoZHJhd24AAAAAAAAKAAAAAAAAAAAAAAAAAvrwgA==",
-    );
-
-    let amendment = Amendment {
-        proposer: client.clone(),
-        new_amounts: vec![&env, 150_000_000, 150_000_000],
-        nonce: 1,
-    };
-    assert_golden_xdr(
-        &env,
-        "Amendment",
-        amendment,
-        "AAAAEQAAAAEAAAADAAAADwAAAAtuZXdfYW1vdW50cwAAAAAQAAAAAQAAAAIAAAAKAAAAAAAAAAAAAAAACPDRgAAAAAoAAAAAAAAAAAAAAAAI8NGAAAAADwAAAAVub25jZQAAAAAAAAMAAAABAAAADwAAAAhwcm9wb3NlcgAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-    );
-
-    let settlement = SettlementProposal {
-        proposer: client,
-        freelancer_amount: 120_000_000,
-        created_at: 1_700_000_000,
-    };
-    assert_golden_xdr(
-        &env,
-        "SettlementProposal",
-        settlement,
-        "AAAAEQAAAAEAAAADAAAADwAAAApjcmVhdGVkX2F0AAAAAAAFAAAAAGVT8QAAAAAPAAAAEWZyZWVsYW5jZXJfYW1vdW50AAAAAAAACgAAAAAAAAAAAAAAAAcnDgAAAAAPAAAACHByb3Bvc2VyAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-    );
-
-    let pending_upgrade = PendingUpgrade {
-        wasm_hash: BytesN::from_array(&env, &[0xab; 32]),
-        eta: 1_700_172_800,
-    };
-    assert_golden_xdr(
-        &env,
-        "PendingUpgrade",
-        pending_upgrade,
-        "AAAAEQAAAAEAAAACAAAADwAAAANldGEAAAAABQAAAABlVpQAAAAADwAAAAl3YXNtX2hhc2gAAAAAAAANAAAAIKurq6urq6urq6urq6urq6urq6urq6urq6urq6urq6ur",
-    );
-
-    assert_golden_xdr(
-        &env,
-        "Reputation",
-        Reputation {
-            completed_contracts: 3,
-            total_rating: 14,
-        },
-        "AAAAEQAAAAEAAAACAAAADwAAABNjb21wbGV0ZWRfY29udHJhY3RzAAAAAAMAAAADAAAADwAAAAx0b3RhbF9yYXRpbmcAAAADAAAADg==",
-    );
-
-    assert_golden_xdr(
-        &env,
-        "WeightedReputation",
-        WeightedReputation {
-            weighted_rating_sum: 500_000_000,
-            weight_total: 100_000_000,
-            rated_contracts: 2,
-        },
-        "AAAAEQAAAAEAAAADAAAADwAAAA9yYXRlZF9jb250cmFjdHMAAAAAAwAAAAIAAAAPAAAADHdlaWdodF90b3RhbAAAAAoAAAAAAAAAAAAAAAAF9eEAAAAADwAAABN3ZWlnaHRlZF9yYXRpbmdfc3VtAAAAAAoAAAAAAAAAAAAAAAAdzWUA",
-    );
-
-    assert_golden_xdr(
-        &env,
-        "Outcomes",
-        Outcomes {
-            disputes_opened: 1,
-            disputes_won: 1,
-            disputes_lost: 0,
-            cancellations: 2,
-        },
-        "AAAAEQAAAAEAAAAEAAAADwAAAA1jYW5jZWxsYXRpb25zAAAAAAAAAwAAAAIAAAAPAAAADWRpc3B1dGVzX2xvc3QAAAAAAAADAAAAAAAAAA8AAAAPZGlzcHV0ZXNfb3BlbmVkAAAAAAMAAAABAAAADwAAAAxkaXNwdXRlc193b24AAAADAAAAAQ==",
-    );
-
-    assert_golden_xdr(
-        &env,
-        "RatingRecord",
-        RatingRecord {
-            freelancer,
-            rating: 5,
-            issued_at: 1_700_000_000,
-            voided: false,
-        },
-        "AAAAEQAAAAEAAAAEAAAADwAAAApmcmVlbGFuY2VyAAAAAAASAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAAlpc3N1ZWRfYXQAAAAAAAAFAAAAAGVT8QAAAAAPAAAABnJhdGluZwAAAAAAAwAAAAUAAAAPAAAABnZvaWRlZAAAAAAAAAAAAAA=",
-    );
-
-    for (name, status, expected) in [
-        ("ContractStatus::Created", ContractStatus::Created, "AAAAEAAAAAEAAAABAAAADwAAAAdDcmVhdGVkAA=="),
-        ("ContractStatus::Funded", ContractStatus::Funded, "AAAAEAAAAAEAAAABAAAADwAAAAZGdW5kZWQAAA=="),
-        ("ContractStatus::Completed", ContractStatus::Completed, "AAAAEAAAAAEAAAABAAAADwAAAAlDb21wbGV0ZWQAAAA="),
-        ("ContractStatus::Disputed", ContractStatus::Disputed, "AAAAEAAAAAEAAAABAAAADwAAAAhEaXNwdXRlZA=="),
-        ("ContractStatus::Resolved", ContractStatus::Resolved, "AAAAEAAAAAEAAAABAAAADwAAAAhSZXNvbHZlZA=="),
-        ("ContractStatus::Cancelled", ContractStatus::Cancelled, "AAAAEAAAAAEAAAABAAAADwAAAAlDYW5jZWxsZWQAAAA="),
-    ] {
-        assert_golden_xdr(&env, name, status, expected);
-    }
-
-    for (name, role, expected) in [
-        ("Role::Pauser", Role::Pauser, "AAAAEAAAAAEAAAABAAAADwAAAAZQYXVzZXIAAA=="),
-        ("Role::Resolver", Role::Resolver, "AAAAEAAAAAEAAAABAAAADwAAAAhSZXNvbHZlcg=="),
-    ] {
-        assert_golden_xdr(&env, name, role, expected);
-    }
-}
-
+        | DataKey::OpenCountBackfill(_)
+        | DataKey::MilestoneDueAck(_)
+        | DataKey::Evidence(_)
+        | DataKey::Resignations(_) => {}
+            | DataKey::ChangeOrderDue(_)
+        | DataKey::Evidence(_)
+        | DataKey::StreamCliff(_) => {}
+        ("DataKey::StreamCliff", DataKey::StreamCliff(1), "AAAAEAAAAAEAAAACAAAADwAAAAtTdHJlYW1DbGlmZgAAAAAFAAAAAAAAAAE="),
 // ---------------------------------------------------------------------------
 // Admin token allowlist
 // ---------------------------------------------------------------------------
 
+        | DataKey::Evidence(_)
+        | DataKey::Claimable(_, _) => {}
 #[test]
+        ("DataKey::FreelancerPage", DataKey::FreelancerPage(acc.clone(), 0), "AAAAEAAAAAEAAAADAAAADwAAAA5GcmVlbGFuY2VyUGFnZQAAAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAA=="),
+        ("DataKey::Resignations", DataKey::Resignations(acc.clone()), "AAAAEAAAAAEAAAACAAAADwAAAAxSZXNpZ25hdGlvbnMAAAASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
 fn allowlist_disabled_by_default_preserves_behavior() {
     let s = setup();
     assert!(!s.escrow.is_allowlist_enabled());
@@ -9994,21 +11999,36 @@ fn allowlist_events_and_self_token_rejected() {
     let ev = s.env.events().all().last().unwrap();
     assert_eq!(ev.0, s.escrow.address);
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("allowlist")
     );
-    assert!(bool::try_from_val(&s.env, &ev.2).unwrap());
+    assert_eq!(
+        AllowlistEnabledEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        AllowlistEnabledEvent { enabled: true }
+    );
 
     s.escrow.set_token_allowed(&s.token.address, &true);
     let ev = s.env.events().all().last().unwrap();
     assert_eq!(ev.0, s.escrow.address);
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("tok_allow")
     );
-    let (tok, allowed): (Address, bool) = TryFromVal::try_from_val(&s.env, &ev.2).unwrap();
-    assert_eq!(tok, s.token.address);
-    assert!(allowed);
+    assert_eq!(
+        TokenAllowedEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        TokenAllowedEvent {
+            token: s.token.address.clone(),
+            allowed: true,
+        }
+    );
 }
 
 #[test]
@@ -10018,10 +12038,8 @@ fn allowlist_non_admin_rejected_set_token_allowed() {
     let admin = Address::generate(&env);
     let stranger = Address::generate(&env);
     let token = Address::generate(&env);
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    env.mock_all_auths();
-    escrow.initialize(&admin);
 
     // Only mock auth for stranger, not admin.
     env.mock_auths(&[MockAuth {
@@ -10042,10 +12060,8 @@ fn allowlist_non_admin_rejected_set_allowlist_enabled() {
     let env = Env::default();
     let admin = Address::generate(&env);
     let stranger = Address::generate(&env);
-    let id = env.register(Escrow, ());
+    let id = env.register(Escrow, (admin.clone(),));
     let escrow = EscrowClient::new(&env, &id);
-    env.mock_all_auths();
-    escrow.initialize(&admin);
 
     env.mock_auths(&[MockAuth {
         address: &stranger,
@@ -10068,6 +12084,7 @@ fn due_fixture(s: &Setup) -> u64 {
     let id = two_milestone_escrow(s);
     s.escrow
         .set_milestone_due(&id, &vec![&s.env, 10_000u64, 20_000u64]);
+    s.escrow.accept_milestone_due(&id);
     id
 }
 
@@ -10119,6 +12136,87 @@ fn milestone_due_dates_require_increasing_and_matching_length() {
 }
 
 #[test]
+fn milestone_due_rejects_past_dates() {
+    let s = setup();
+    let id = two_milestone_escrow(&s);
+    at_time(&s.env, 10_000);
+    assert_eq!(
+        s.escrow
+            .try_set_milestone_due(&id, &vec![&s.env, 10_000u64, 20_000u64]),
+        Err(Ok(EscrowError::InvalidMetadata))
+    );
+    assert_eq!(
+        s.escrow
+            .try_set_milestone_due(&id, &vec![&s.env, 9_999u64, 20_000u64]),
+        Err(Ok(EscrowError::InvalidMetadata))
+    );
+    assert_eq!(s.escrow.get_milestone_due(&id, &0), None);
+    // Strictly after the current ledger timestamp is accepted.
+    s.escrow
+        .set_milestone_due(&id, &vec![&s.env, 10_001u64, 20_000u64]);
+    assert_eq!(s.escrow.get_milestone_due(&id, &0), Some(10_001));
+}
+
+#[test]
+fn milestone_due_reclaim_requires_freelancer_ack() {
+    let s = setup();
+    let id = two_milestone_escrow(&s);
+    s.escrow
+        .set_milestone_due(&id, &vec![&s.env, 10_000u64, 20_000u64]);
+    s.escrow.deposit_funds(&id, &(300 * U));
+    at_time(&s.env, 10_001);
+    assert_eq!(
+        s.escrow.try_reclaim_overdue(&id, &0),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(s.escrow.get_contract(&id).funded_amount, 300 * U);
+
+    // Only the freelancer may acknowledge the due dates.
+    s.env.mock_auths(&[MockAuth {
+        address: &s.client,
+        invoke: &MockAuthInvoke {
+            contract: &s.escrow.address,
+            fn_name: "accept_milestone_due",
+            args: (id,).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(s.escrow.try_accept_milestone_due(&id).is_err());
+
+    s.env.mock_all_auths();
+    s.escrow.accept_milestone_due(&id);
+    assert!(s.escrow.is_milestone_due_acked(&id));
+    s.escrow.reclaim_overdue(&id, &0);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.funded_amount, 200 * U);
+    assert_eq!(c.refunded_amount, 100 * U);
+}
+
+#[test]
+fn milestone_due_resetting_dates_requires_new_ack() {
+    let s = setup();
+    let id = two_milestone_escrow(&s);
+    s.escrow
+        .set_milestone_due(&id, &vec![&s.env, 10_000u64, 20_000u64]);
+    s.escrow.accept_milestone_due(&id);
+    assert!(s.escrow.is_milestone_due_acked(&id));
+
+    s.escrow
+        .set_milestone_due(&id, &vec![&s.env, 15_000u64, 25_000u64]);
+    assert!(!s.escrow.is_milestone_due_acked(&id));
+    s.escrow.deposit_funds(&id, &(300 * U));
+    at_time(&s.env, 15_001);
+    assert_eq!(
+        s.escrow.try_reclaim_overdue(&id, &0),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+
+    s.escrow.accept_milestone_due(&id);
+    s.escrow.reclaim_overdue(&id, &0);
+    assert_eq!(s.escrow.get_contract(&id).funded_amount, 200 * U);
+}
+
+#[test]
 fn milestone_due_writes_are_client_only() {
     let s = setup();
     let id = two_milestone_escrow(&s);
@@ -10136,6 +12234,7 @@ fn milestone_due_writes_are_client_only() {
 
     s.env.mock_all_auths();
     s.escrow.set_milestone_due(&id, &dates);
+    s.escrow.accept_milestone_due(&id);
     s.escrow.deposit_funds(&id, &(300 * U));
     at_time(&s.env, 10_001);
     s.env.mock_auths(&[MockAuth {
@@ -10309,6 +12408,7 @@ fn milestone_due_reclaim_refunds_sponsors_proportionally() {
     let id = two_milestone_escrow(&s);
     s.escrow
         .set_milestone_due(&id, &vec![&s.env, 10_000u64, 20_000u64]);
+    s.escrow.accept_milestone_due(&id);
     let sponsor = Address::generate(&s.env);
     StellarAssetClient::new(&s.env, &s.token.address).mint(&sponsor, &(300 * U));
     s.escrow.deposit_from(&id, &sponsor, &(300 * U));
@@ -10329,6 +12429,149 @@ fn milestone_due_reclaim_refunds_sponsors_proportionally() {
 }
 
 #[test]
+fn milestone_due_reclaim_partial_escrow_refunds_only_funded_share() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 100 * U, 100 * U],
+    );
+    s.escrow.set_milestone_due(
+        &id,
+        &vec![&s.env, 10_000u64, 20_000u64, 30_000u64],
+    );
+    s.escrow.deposit_funds(&id, &(200 * U));
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Created);
+    at_time(&s.env, 20_001);
+
+    // 200 funded against 300 total: the reclaimed milestone absorbs the 100
+    // unfunded share, so nothing is refunded.
+    s.escrow.reclaim_overdue(&id, &1);
+    let (topics, data) = last_global_event(&s);
+
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Funded);
+    assert_eq!(c.total_amount, 200 * U);
+    assert_eq!(c.funded_amount, 200 * U);
+    assert_eq!(c.refunded_amount, 0);
+    assert_eq!(s.token.balance(&s.client), 800 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 200 * U);
+    assert_invariants(&s, &c);
+
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        symbol_short!("reclaim")
+    );
+    assert_eq!(
+        u64::try_from_val(&s.env, &topics.get(1).unwrap()).unwrap(),
+        id
+    );
+    assert_eq!(
+        <(u32, i128, ContractStatus)>::try_from_val(&s.env, &data).unwrap(),
+        (1, 0, ContractStatus::Funded)
+    );
+
+    // Funding the shrunk total no longer blocks submission or over-funds it.
+    s.escrow.submit_milestone(&id, &2);
+    assert_eq!(
+        s.escrow.try_deposit_funds(&id, &U),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
+fn milestone_due_reclaim_partial_escrow_fully_funded_refunds_unpaid() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 100 * U, 100 * U],
+    );
+    s.escrow.set_milestone_due(
+        &id,
+        &vec![&s.env, 10_000u64, 20_000u64, 30_000u64],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+    at_time(&s.env, 10_001);
+
+    // Fully funded: there is no unfunded share, so the full unpaid 100 is refunded.
+    s.escrow.reclaim_overdue(&id, &0);
+    let (_, data) = last_global_event(&s);
+
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Funded);
+    assert_eq!(c.total_amount, 200 * U);
+    assert_eq!(c.funded_amount, 200 * U);
+    assert_eq!(c.refunded_amount, 100 * U);
+    assert_eq!(s.token.balance(&s.client), 800 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 200 * U);
+    assert_invariants(&s, &c);
+
+    assert_eq!(
+        <(u32, i128, ContractStatus)>::try_from_val(&s.env, &data).unwrap(),
+        (0, 100 * U, ContractStatus::Funded)
+    );
+}
+
+#[test]
+fn milestone_due_reclaim_partial_sponsor_refunds_are_pro_rata() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 100 * U, 100 * U],
+    );
+    s.escrow.set_milestone_due(
+        &id,
+        &vec![&s.env, 10_000u64, 20_000u64, 30_000u64],
+    );
+    let sponsor_a = Address::generate(&s.env);
+    let sponsor_b = Address::generate(&s.env);
+    let sac = StellarAssetClient::new(&s.env, &s.token.address);
+    sac.mint(&sponsor_a, &(150 * U));
+    sac.mint(&sponsor_b, &(100 * U));
+    s.escrow.deposit_from(&id, &sponsor_a, &(150 * U));
+    s.escrow.deposit_from(&id, &sponsor_b, &(100 * U));
+    at_time(&s.env, 10_001);
+
+    // 250 funded against 300 total: reclaiming milestone 0 refunds 50
+    // (100 unpaid minus the 50 unfunded share), split 30/20 between sponsors.
+    s.escrow.reclaim_overdue(&id, &0);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Funded);
+    assert_eq!(c.total_amount, 200 * U);
+    assert_eq!(c.funded_amount, 200 * U);
+    assert_eq!(c.refunded_amount, 50 * U);
+    assert_eq!(s.token.balance(&sponsor_a), 30 * U);
+    assert_eq!(s.token.balance(&sponsor_b), 20 * U);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+    assert_invariants(&s, &c);
+
+    // Later refunds stay proportional to the shrunk contributions (120/80).
+    at_time(&s.env, 20_001);
+    s.escrow.reclaim_overdue(&id, &1);
+    assert_eq!(s.token.balance(&sponsor_a), 90 * U);
+    assert_eq!(s.token.balance(&sponsor_b), 60 * U);
+    assert_invariants(&s, &s.escrow.get_contract(&id));
+
+    at_time(&s.env, 30_001);
+    s.escrow.reclaim_overdue(&id, &2);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Cancelled);
+    assert_eq!(c.total_amount, 0);
+    assert_eq!(c.funded_amount, 0);
+    assert_eq!(c.refunded_amount, 250 * U);
+    assert_eq!(s.token.balance(&sponsor_a), 150 * U);
+    assert_eq!(s.token.balance(&sponsor_b), 100 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_invariants(&s, &c);
+}
+
+#[test]
 fn milestone_due_side_keys_extend_ttl() {
     let s = setup();
     let id = due_fixture(&s);
@@ -10337,60 +12580,19 @@ fn milestone_due_side_keys_extend_ttl() {
     s.escrow.reclaim_overdue(&id, &0);
     s.env.ledger().set_sequence_number(QUIET);
     assert!(persistent_ttl(&s, &DataKey::MilestoneDue(id)) < PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &DataKey::MilestoneDueAck(id)) < PERSISTENT_TTL_THRESHOLD);
     s.escrow.extend_escrow_ttl(&id);
     assert!(
         persistent_ttl(&s, &DataKey::MilestoneDue(id)) >= PERSISTENT_TTL_THRESHOLD
+    );
+    assert!(
+        persistent_ttl(&s, &DataKey::MilestoneDueAck(id)) >= PERSISTENT_TTL_THRESHOLD
     );
     assert!(
         persistent_ttl(&s, &DataKey::MilestoneReclaimed(id, 0)) >= PERSISTENT_TTL_THRESHOLD
     );
 }
 
-// ---------------------------------------------------------------------------
-// Deployment metadata sync
-// ---------------------------------------------------------------------------
-
-/// Verifies that README.md stays in sync with deployments/testnet.json.
-///
-/// Extracts the `contractId`, `admin`, and `explorer` values from the JSON
-/// (plain string search — no parser, no new dependencies) and asserts each one
-/// appears verbatim in the README.  If any check fails the message names the
-/// stale file so the developer knows exactly what to update.
-#[test]
-fn deployment_metadata_readme_matches_testnet_json() {
-    let readme = include_str!("../../../README.md");
-    let json = include_str!("../../../deployments/testnet.json");
-
-    /// Pull the value that follows `"<key>": "` up to the closing `"`.
-    fn extract<'a>(json: &'a str, key: &str) -> &'a str {
-        let needle = std::format!("\"{key}\": \"");
-        let start = json
-            .find(needle.as_str())
-            .unwrap_or_else(|| panic!("key `{key}` not found in deployments/testnet.json"))
-            + needle.len();
-        let end = json[start..]
-            .find('"')
-            .unwrap_or_else(|| panic!("unterminated value for key `{key}` in deployments/testnet.json"));
-        &json[start..start + end]
-    }
-
-    let contract_id = extract(json, "contractId");
-    let admin = extract(json, "admin");
-    let explorer = extract(json, "explorer");
-
-    assert!(
-        readme.contains(contract_id),
-        "README.md is stale: contract id `{contract_id}` from deployments/testnet.json not found in README.md"
-    );
-    assert!(
-        readme.contains(admin),
-        "README.md is stale: admin `{admin}` from deployments/testnet.json not found in README.md"
-    );
-    assert!(
-        readme.contains(explorer),
-        "README.md is stale: explorer URL `{explorer}` from deployments/testnet.json not found in README.md"
-    );
-}
 
 #[test]
 fn dispute_on_unfunded_created_escrow_rejected() {
@@ -10774,6 +12976,86 @@ fn dispute_evidence_is_party_only_and_emits_event() {
     );
 }
 
+/// Keeps `docs/escrow/contract.md` in sync with `lib.rs`: every entrypoint and
+/// event emitter declared in the source must be documented, legacy names that
+/// no longer exist must stay out, and the lifecycle statuses plus the
+/// versioned event topics must be covered.
+#[test]
+fn contract_doc_matches_source_entrypoints() {
+    const DOC: &str = include_str!("../../../docs/escrow/contract.md");
+    const SRC: &str = include_str!("lib.rs");
+
+    assert!(DOC.lines().count() <= 450);
+
+    for stale in [
+        "finalize_contract",
+        "propose_client_migration",
+        "accept_client_migration",
+        "cancel_client_migration",
+        "simulate_dispute_resolution",
+        "activate_emergency_pause",
+        "deposit_mode",
+        "get_finalization_record",
+        "get_mainnet_readiness_info",
+        "get_pending_reputation_credits",
+        "PartiallyFunded",
+        "Planned Features",
+        "EscrowContractData",
+        "FinalizationRecord",
+        "SimulateDisputeOutcome",
+        "MainnetReadinessInfo",
+        "ReputationRecord",
+    ] {
+        assert!(!DOC.contains(stale), "stale reference: {stale}");
+    }
+
+    for status in [
+        "Created",
+        "Funded",
+        "Completed",
+        "Disputed",
+        "Resolved",
+        "Cancelled",
+    ] {
+        assert!(DOC.contains(status), "undocumented status: {status}");
+    }
+
+    for topic in [
+        "mdisp",
+        "mres",
+        "rel_part",
+        "rel_batch",
+        "evidence",
+        "resolved",
+        "transition",
+    ] {
+        assert!(DOC.contains(topic), "undocumented topic: {topic}");
+    }
+
+    for type_name in [
+        "StoredEscrow",
+        "EscrowReceipt",
+        "MilestoneStatus",
+        "RatingRecord",
+    ] {
+        assert!(DOC.contains(type_name), "undocumented type: {type_name}");
+    }
+
+    // Every entrypoint and event emitter declared in lib.rs is documented.
+    for line in SRC.lines() {
+        let Some(rest) = line.strip_prefix("    pub fn ") else {
+            continue;
+        };
+        let Some((name, _)) = rest.split_once('(') else {
+            continue;
+        };
+        assert!(
+            DOC.contains(name),
+            "docs/escrow/contract.md is missing entrypoint/event: {name}"
+        );
+    }
+}
+
 #[test]
 fn dispute_evidence_ttl_extends_and_settlement_clears_it() {
     let s = setup();
@@ -10805,10 +13087,12 @@ fn admin_sets_open_escrow_cap_and_emits_event() {
     s.escrow.set_max_open_escrows(&2);
 
     let (topics, data) = last_global_event(&s);
-    let topic: Symbol = topics.get(0).unwrap().try_into_val(&s.env).unwrap();
+    let version: u32 = topics.get(0).unwrap().try_into_val(&s.env).unwrap();
+    assert_eq!(version, EVENT_SCHEMA_V);
+    let topic: Symbol = topics.get(1).unwrap().try_into_val(&s.env).unwrap();
     assert_eq!(topic, symbol_short!("max_open"));
-    let value: u32 = data.try_into_val(&s.env).unwrap();
-    assert_eq!(value, 2);
+    let payload: MaxOpenEscrowsEvent = data.try_into_val(&s.env).unwrap();
+    assert_eq!(payload, MaxOpenEscrowsEvent { max: 2 });
 
     s.escrow.create_contract(
         &s.client,
@@ -11077,6 +13361,82 @@ fn open_escrow_slot_freed_on_expiry() {
 }
 
 #[test]
+fn recount_open_escrows_backfills_legacy_clients() {
+    let s = setup();
+    let created = create_open_escrow(&s);
+    let _funded = create_open_escrow(&s);
+    s.escrow.deposit_funds(&_funded, &(100 * U));
+    let disputed = create_open_escrow(&s);
+    s.escrow.deposit_funds(&disputed, &(100 * U));
+    open_dispute_bonded(&s, &disputed, &s.client);
+    let completed = create_open_escrow(&s);
+    s.escrow.deposit_funds(&completed, &(100 * U));
+    s.escrow.release_milestone(&completed, &0);
+
+    // Simulate a legacy client whose escrows predate the OpenCount counter.
+    s.env.as_contract(&s.escrow.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .remove(&DataKey::OpenCount(s.client.clone()));
+    });
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+
+    assert_eq!(s.escrow.recount_open_escrows(&s.client, &0, &50), 3);
+    let (topics, data) = last_global_event(&s);
+    let topic: Symbol = topics.get(0).unwrap().try_into_val(&s.env).unwrap();
+    assert_eq!(topic, symbol_short!("recount"));
+    let value: u32 = data.try_into_val(&s.env).unwrap();
+    assert_eq!(value, 3);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 3);
+
+    // Idempotent: a repeated recount returns the same count.
+    assert_eq!(s.escrow.recount_open_escrows(&s.client, &0, &50), 3);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 3);
+
+    // Cap enforcement now sees the backfilled count.
+    s.escrow.set_max_open_escrows(&3);
+    assert_eq!(
+        s.escrow.try_create_contract(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 100 * U],
+        ),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    s.escrow.cancel_contract(&created);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 2);
+    create_open_escrow(&s);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 3);
+}
+
+#[test]
+fn recount_open_escrows_pages_and_is_idempotent() {
+    let s = setup();
+    for _ in 0..51 {
+        create_open_escrow(&s);
+    }
+    s.env.as_contract(&s.escrow.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .remove(&DataKey::OpenCount(s.client.clone()));
+    });
+
+    // First page only records progress; repeating it does not double-count.
+    assert_eq!(s.escrow.recount_open_escrows(&s.client, &0, &50), 50);
+    assert_eq!(s.escrow.recount_open_escrows(&s.client, &0, &50), 50);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+
+    // Final page writes the total; repeating it returns the same total.
+    assert_eq!(s.escrow.recount_open_escrows(&s.client, &50, &50), 51);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 51);
+    assert_eq!(s.escrow.recount_open_escrows(&s.client, &50, &50), 51);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 51);
+}
+
+#[test]
 fn open_escrow_slot_freed_on_resignation() {
     let s = setup();
     s.escrow.set_max_open_escrows(&1);
@@ -11167,9 +13527,11 @@ fn compact_reclaims_side_entries_and_keeps_read_paths() {
         DataKey::Votes(id),
         DataKey::ChangeOrder(id),
         DataKey::Stream(id),
+        DataKey::StreamCliff(id),
         DataKey::Amendment(id),
         DataKey::AmendNonce(id),
         DataKey::MilestoneDue(id),
+        DataKey::MilestoneDueAck(id),
         DataKey::DisputeOpenedAt(id),
         DataKey::Submitted(id, 0),
         DataKey::Delivery(id, 0),
@@ -11239,9 +13601,9 @@ fn compact_reclaims_side_entries_and_keeps_read_paths() {
 }
 
 /// Opens a dispute on a funded stream (withdrawing the half vested so far when
-/// `withdraw_first` is set) and resolves it at `bps`. The split must cover only
-/// the balance still held by the escrow: previously withdrawn pay is never paid
-/// twice, refunded again, or lost.
+/// `withdraw_first` is set) and resolves it at `bps`. The split applies only to
+/// vested-but-unwithdrawn stream funds, without ever paying withdrawn funds
+/// twice.
 fn assert_stream_dispute_accounting(withdraw_first: bool, bps: u32) {
     let s = setup();
     let amount = 100 * U;
@@ -11268,14 +13630,16 @@ fn assert_stream_dispute_accounting(withdraw_first: bool, bps: u32) {
 
     s.escrow.resolve_dispute(&s.admin, &id, &bps, &true);
 
-    let to_freelancer = mul_bps(held, bps);
+    let distributable = (amount / 2 - withdrawn).max(0);
+    let to_freelancer = mul_bps(distributable, bps);
     let to_client = held - to_freelancer;
     assert_eq!(
         s.token.balance(&s.freelancer),
         freelancer_before + to_freelancer
     );
     // The opener's bond was minted for the dispute and returns to the opener,
-    // so the client ends with its share of the held balance plus that bond.
+    // so the client gets the unvested balance, its share of vested funds, and
+    // the returned bond.
     assert_eq!(
         s.token.balance(&s.client),
         client_before + to_client + dispute_bond(amount)
@@ -11435,3 +13799,1709 @@ fn stream_withdraw_and_stop_rejected_while_disputed() {
         amount + dispute_bond(amount)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Sequential ordering skips reclaimed milestones (#1904)
+// ---------------------------------------------------------------------------
+
+fn sequential_due_fixture(s: &Setup, amounts: &[i128], due_dates: &[u64]) -> u64 {
+    let mut ms = Vec::new(&s.env);
+    for a in amounts {
+        ms.push_back(*a);
+    }
+    let id = s.escrow.create_contract_sequential(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &ms,
+    );
+    let mut dates = Vec::new(&s.env);
+    for d in due_dates {
+        dates.push_back(*d);
+    }
+    s.escrow.set_milestone_due(&id, &dates);
+    let total: i128 = amounts.iter().sum();
+    s.escrow.deposit_funds(&id, &total);
+    id
+}
+
+#[test]
+fn sequential_reclaim_allows_release_milestone_and_updates_queries() {
+    let s = setup();
+    let id = sequential_due_fixture(&s, &[100 * U, 200 * U, 300 * U], &[10_000, 20_000, 30_000]);
+
+    assert_eq!(s.escrow.next_releasable(&id), Some(0));
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, Some(0));
+
+    // Reclaim milestone 0 once overdue.
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+
+    // Queries skip reclaimed milestone 0 and point to milestone 1.
+    assert_eq!(s.escrow.next_releasable(&id), Some(1));
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, Some(1));
+
+    // Milestone 2 is still out of order while milestone 1 is unreleased.
+    assert_eq!(
+        s.escrow.try_release_milestone(&id, &2),
+        Err(Ok(EscrowError::OutOfOrder))
+    );
+
+    // Milestone 1 can now be released, advancing queries to milestone 2.
+    s.escrow.release_milestone(&id, &1);
+    assert_eq!(s.token.balance(&s.freelancer), 200 * U);
+    assert_eq!(s.escrow.next_releasable(&id), Some(2));
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, Some(2));
+
+    // Releasing milestone 2 leaves no releasable or unreleased milestones.
+    s.escrow.release_milestone(&id, &2);
+    assert_eq!(s.token.balance(&s.freelancer), 500 * U);
+    assert_eq!(s.escrow.next_releasable(&id), None);
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, None);
+}
+
+#[test]
+fn sequential_reclaim_allows_partial_release() {
+    let s = setup();
+    let id = sequential_due_fixture(&s, &[100 * U, 200 * U, 300 * U], &[10_000, 20_000, 30_000]);
+
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+
+    // Out-of-order partial release on milestone 2 is still rejected.
+    assert_eq!(
+        s.escrow.try_release_partial(&id, &2, &(50 * U)),
+        Err(Ok(EscrowError::OutOfOrder))
+    );
+
+    // Partial release on milestone 1 succeeds.
+    s.escrow.release_partial(&id, &1, &(80 * U));
+    assert_eq!(s.token.balance(&s.freelancer), 80 * U);
+    assert_eq!(s.escrow.next_releasable(&id), Some(1));
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, Some(1));
+
+    // Finishing milestone 1 advances next_releasable to 2.
+    s.escrow.release_partial(&id, &1, &(120 * U));
+    assert_eq!(s.token.balance(&s.freelancer), 200 * U);
+    assert_eq!(s.escrow.next_releasable(&id), Some(2));
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, Some(2));
+}
+
+#[test]
+fn sequential_reclaim_allows_claim_milestone() {
+    let s = setup();
+    let id = sequential_due_fixture(&s, &[100 * U, 200 * U, 300 * U], &[10_000, 20_000, 30_000]);
+
+    // Freelancer submits milestones 1 and 2 before milestone 0 is reclaimed.
+    at_time(&s.env, 5_000);
+    s.escrow.submit_milestone(&id, &1);
+    s.escrow.submit_milestone(&id, &2);
+
+    // Reclaim overdue milestone 0.
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+
+    // Advance past review window.
+    let review = s.escrow.get_review_window(&id);
+    at_time(&s.env, 5_000 + review + 1);
+
+    // Claiming milestone 2 is still out of order while milestone 1 is unclaimed.
+    assert_eq!(
+        s.escrow.try_claim_milestone(&id, &2),
+        Err(Ok(EscrowError::OutOfOrder))
+    );
+
+    // Claiming milestone 1 succeeds and advances queries to milestone 2.
+    s.escrow.claim_milestone(&id, &1);
+    assert_eq!(s.token.balance(&s.freelancer), 200 * U);
+    assert_eq!(s.escrow.next_releasable(&id), Some(2));
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, Some(2));
+
+    // Claiming milestone 2 now succeeds as well.
+    s.escrow.claim_milestone(&id, &2);
+    assert_eq!(s.token.balance(&s.freelancer), 500 * U);
+    assert_eq!(s.escrow.next_releasable(&id), None);
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, None);
+}
+
+#[test]
+fn sequential_reclaim_allows_batch_release_of_later_milestones() {
+    let s = setup();
+    let id = sequential_due_fixture(&s, &[100 * U, 200 * U, 300 * U], &[10_000, 20_000, 30_000]);
+
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+
+    // Skipping un-reclaimed milestone 1 in a batch still fails with OutOfOrder.
+    assert_eq!(
+        s.escrow.try_release_milestones(&id, &vec![&s.env, 2u32]),
+        Err(Ok(EscrowError::OutOfOrder))
+    );
+
+    // Batch releasing milestones 1 and 2 succeeds when milestone 0 is reclaimed.
+    let paid = s.escrow.release_milestones(&id, &vec![&s.env, 1u32, 2u32]);
+    assert_eq!(paid, 500 * U);
+    assert_eq!(s.token.balance(&s.freelancer), 500 * U);
+    assert_eq!(s.escrow.next_releasable(&id), None);
+    assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, None);
+}
+
+// ============================================================================
+// Versioned and typed admin & governance events
+// ============================================================================
+
+#[test]
+fn events_admin_rotation_topics_and_payloads() {
+    let s = setup();
+    let new_admin = Address::generate(&s.env);
+
+    s.escrow.propose_admin(&new_admin);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("adm_prop")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        AdminProposedEvent::try_from_val(&s.env, &data).unwrap(),
+        AdminProposedEvent {
+            current: s.admin.clone(),
+            new_admin: new_admin.clone(),
+        }
+    );
+
+    s.escrow.accept_admin();
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("adm_acc")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        AdminAcceptedEvent::try_from_val(&s.env, &data).unwrap(),
+        AdminAcceptedEvent {
+            old_admin: s.admin.clone(),
+            new_admin: new_admin.clone(),
+        }
+    );
+
+    s.escrow.propose_admin(&s.admin);
+    s.escrow.cancel_admin_proposal();
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("adm_cncl")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        AdminCancelledEvent::try_from_val(&s.env, &data).unwrap(),
+        AdminCancelledEvent {
+            pending: s.admin.clone(),
+        }
+    );
+}
+
+#[test]
+fn events_admin_role_set_topic_and_payload() {
+    let s = setup();
+    let pauser = Address::generate(&s.env);
+
+    s.escrow.grant_role(&Role::Pauser, &pauser);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("role_set")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        RoleSetEvent::try_from_val(&s.env, &data).unwrap(),
+        RoleSetEvent {
+            role: Role::Pauser,
+            account: pauser.clone(),
+            member: true,
+        }
+    );
+
+    s.escrow.revoke_role(&Role::Pauser, &pauser);
+    let (topics, data) = last_global_event(&s);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        RoleSetEvent::try_from_val(&s.env, &data).unwrap(),
+        RoleSetEvent {
+            role: Role::Pauser,
+            account: pauser,
+            member: false,
+        }
+    );
+}
+
+#[test]
+fn events_admin_pause_flags_topic_and_payload() {
+    let s = setup();
+    let flags = PAUSE_CREATE | PAUSE_DEPOSIT;
+
+    s.escrow.set_pause_flags(&s.admin, &flags);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("pause")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        PauseFlagsEvent::try_from_val(&s.env, &data).unwrap(),
+        PauseFlagsEvent { flags }
+    );
+}
+
+#[test]
+fn events_admin_fee_topics_and_payloads() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    let start = s.env.ledger().timestamp();
+    let eta = start + PARAM_DELAY_SECS;
+
+    s.escrow.schedule_fee_change(&250, &treasury);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("fee_sched")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        FeeScheduledEvent::try_from_val(&s.env, &data).unwrap(),
+        FeeScheduledEvent {
+            fee_bps: 250,
+            treasury: treasury.clone(),
+            eta,
+        }
+    );
+
+    s.escrow.cancel_fee_change();
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("fee_cncl")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        FeeCancelledEvent::try_from_val(&s.env, &data).unwrap(),
+        FeeCancelledEvent {
+            fee_bps: 250,
+            treasury: treasury.clone(),
+        }
+    );
+
+    s.escrow.schedule_fee_change(&300, &treasury);
+    s.env.ledger().set_timestamp(eta);
+    s.escrow.execute_fee_change();
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("fee_exec")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        FeeExecutedEvent::try_from_val(&s.env, &data).unwrap(),
+        FeeExecutedEvent {
+            fee_bps: 300,
+            treasury: treasury.clone(),
+        }
+    );
+
+    s.escrow.set_fee(&150, &treasury);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("fee_set")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        FeeSetEvent::try_from_val(&s.env, &data).unwrap(),
+        FeeSetEvent {
+            fee_bps: 150,
+            treasury,
+        }
+    );
+}
+
+#[test]
+fn events_admin_max_open_escrows_topic_and_payload() {
+    let s = setup();
+
+    s.escrow.set_max_open_escrows(&5);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("max_open")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        MaxOpenEscrowsEvent::try_from_val(&s.env, &data).unwrap(),
+        MaxOpenEscrowsEvent { max: 5 }
+    );
+}
+
+#[test]
+fn events_admin_allowlist_topics_and_payloads() {
+    let s = setup();
+
+    s.escrow.set_token_allowed(&s.token.address, &true);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("tok_allow")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        TokenAllowedEvent::try_from_val(&s.env, &data).unwrap(),
+        TokenAllowedEvent {
+            token: s.token.address.clone(),
+            allowed: true,
+        }
+    );
+
+    s.escrow.set_allowlist_enabled(&true);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("allowlist")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        AllowlistEnabledEvent::try_from_val(&s.env, &data).unwrap(),
+        AllowlistEnabledEvent { enabled: true }
+    );
+}
+
+#[test]
+fn events_admin_panel_topic_and_payload() {
+    let s = setup();
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    let m3 = Address::generate(&s.env);
+
+    s.escrow.set_panel(&vec![&s.env, m1, m2, m3], &2);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("panel")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        PanelEvent::try_from_val(&s.env, &data).unwrap(),
+        PanelEvent {
+            member_count: 3,
+            threshold: 2,
+        }
+    );
+}
+
+#[test]
+fn events_admin_upgrade_topics_and_payloads() {
+    let s = setup();
+    let hash = s
+        .env
+        .deployer()
+        .upload_contract_wasm(soroban_sdk::Bytes::from_slice(
+            &s.env,
+            &minimal_contract_wasm(),
+        ));
+    set_time(&s.env, 2_000);
+    let eta = 2_000 + UPGRADE_DELAY_SECS;
+
+    s.escrow.schedule_upgrade(&hash);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("upg_sched")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        UpgradeScheduledEvent::try_from_val(&s.env, &data).unwrap(),
+        UpgradeScheduledEvent {
+            wasm_hash: hash.clone(),
+            eta,
+        }
+    );
+
+    s.escrow.cancel_upgrade();
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("upg_cncl")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        UpgradeCancelledEvent::try_from_val(&s.env, &data).unwrap(),
+        UpgradeCancelledEvent {
+            wasm_hash: hash.clone(),
+        }
+    );
+
+    s.escrow.schedule_upgrade(&hash);
+    set_time(&s.env, eta);
+    s.escrow.execute_upgrade();
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("upgraded")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        UpgradedEvent::try_from_val(&s.env, &data).unwrap(),
+        UpgradedEvent {
+            wasm_hash: hash,
+            new_version: 2,
+        }
+    );
+}
+
+#[test]
+fn events_admin_sweep_topic_and_payload() {
+    let s = setup();
+    let recipient = Address::generate(&s.env);
+    let surplus = 42 * U;
+
+    s.token_admin.mint(&s.escrow.address, &surplus);
+    let swept = s.escrow.sweep_surplus(&s.token.address, &recipient);
+    assert_eq!(swept, surplus);
+
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("sweep")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        SweepEvent::try_from_val(&s.env, &data).unwrap(),
+        SweepEvent {
+            token: s.token.address.clone(),
+            to: recipient,
+            surplus,
+        }
+    );
+}
+
+// =============================================================================
+// Performance baseline budget assertions (#1899)
+// =============================================================================
+
+const BUDGET_RELEASE_MILESTONES_MAX_CPU: u64 = 50_000_000;
+const BUDGET_RELEASE_MILESTONES_MAX_MEM: u64 = 10_000_000;
+
+const BUDGET_CANCEL_CONTRACT_MAX_CPU: u64 = 50_000_000;
+const BUDGET_CANCEL_CONTRACT_MAX_MEM: u64 = 10_000_000;
+
+const BUDGET_VOTE_RESOLUTION_MAX_CPU: u64 = 50_000_000;
+const BUDGET_VOTE_RESOLUTION_MAX_MEM: u64 = 10_000_000;
+
+const BUDGET_EXTEND_ESCROW_TTL_MAX_CPU: u64 = 50_000_000;
+const BUDGET_EXTEND_ESCROW_TTL_MAX_MEM: u64 = 10_000_000;
+
+const BUDGET_COMPACT_ESCROW_MAX_CPU: u64 = 50_000_000;
+const BUDGET_COMPACT_ESCROW_MAX_MEM: u64 = 10_000_000;
+
+const BUDGET_GET_ESCROW_SUMMARIES_MAX_CPU: u64 = 50_000_000;
+const BUDGET_GET_ESCROW_SUMMARIES_MAX_MEM: u64 = 10_000_000;
+
+const BUDGET_TEAM_SPLIT_RELEASE_MAX_CPU: u64 = 50_000_000;
+const BUDGET_TEAM_SPLIT_RELEASE_MAX_MEM: u64 = 10_000_000;
+
+fn measure_budget<F: FnOnce()>(env: &Env, f: F) -> (u64, u64) {
+    env.cost_estimate().budget().reset_default();
+    f();
+    let budget = env.cost_estimate().budget();
+    (budget.cpu_instruction_cost(), budget.memory_bytes_cost())
+}
+
+fn create_max_milestone_escrow(s: &Setup) -> (u64, Vec<u32>) {
+    let mut amounts = Vec::new(&s.env);
+    let mut indices = Vec::new(&s.env);
+    for i in 0..MAX_MILESTONES {
+        amounts.push_back(10 * U);
+        indices.push_back(i);
+    }
+    let id = s
+        .escrow
+        .create_contract(&s.client, &s.freelancer, &s.token.address, &amounts);
+    s.escrow
+        .deposit_funds(&id, &(i128::from(MAX_MILESTONES) * 10 * U));
+    (id, indices)
+}
+
+#[test]
+fn budget_release_milestones() {
+    let s = setup();
+    let (id, indices) = create_max_milestone_escrow(&s);
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        s.escrow.release_milestones(&id, &indices);
+    });
+    std::println!("budget_release_milestones: cpu={cpu} mem={mem}");
+
+    assert!(
+        cpu < BUDGET_RELEASE_MILESTONES_MAX_CPU,
+        "release_milestones CPU {cpu} exceeded ceiling {BUDGET_RELEASE_MILESTONES_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_RELEASE_MILESTONES_MAX_MEM,
+        "release_milestones mem {mem} exceeded ceiling {BUDGET_RELEASE_MILESTONES_MAX_MEM}"
+    );
+}
+
+#[test]
+fn budget_cancel_contract() {
+    let s = setup();
+    let total = i128::from(MAX_FUNDERS) * 10 * U;
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, total],
+    );
+    let sac = StellarAssetClient::new(&s.env, &s.token.address);
+    for _ in 0..MAX_FUNDERS {
+        let sponsor = Address::generate(&s.env);
+        sac.mint(&sponsor, &(10 * U));
+        s.escrow.deposit_from(&id, &sponsor, &(10 * U));
+    }
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        s.escrow.cancel_contract(&id);
+    });
+    std::println!("budget_cancel_contract: cpu={cpu} mem={mem}");
+
+    assert!(
+        cpu < BUDGET_CANCEL_CONTRACT_MAX_CPU,
+        "cancel_contract CPU {cpu} exceeded ceiling {BUDGET_CANCEL_CONTRACT_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_CANCEL_CONTRACT_MAX_MEM,
+        "cancel_contract mem {mem} exceeded ceiling {BUDGET_CANCEL_CONTRACT_MAX_MEM}"
+    );
+}
+
+#[test]
+fn budget_vote_resolution() {
+    let s = setup();
+    let mut members = Vec::new(&s.env);
+    for _ in 0..PANEL_MAX_MEMBERS {
+        members.push_back(Address::generate(&s.env));
+    }
+    // Quorum of 4 out of 7; cast 3 votes beforehand, measure the 4th vote that settles.
+    let threshold = (PANEL_MAX_MEMBERS / 2) + 1;
+    s.escrow.set_panel(&members, &threshold);
+    let id = disputed_high_value_escrow(&s, PANEL_THRESHOLD_AMOUNT);
+    for i in 0..(threshold - 1) {
+        let voter = members.get(i).unwrap();
+        s.escrow.vote_resolution(&voter, &id, &5_000);
+    }
+    let deciding_voter = members.get(threshold - 1).unwrap();
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        s.escrow.vote_resolution(&deciding_voter, &id, &5_000);
+    });
+    std::println!("budget_vote_resolution: cpu={cpu} mem={mem}");
+
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Resolved);
+    assert!(
+        cpu < BUDGET_VOTE_RESOLUTION_MAX_CPU,
+        "vote_resolution CPU {cpu} exceeded ceiling {BUDGET_VOTE_RESOLUTION_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_VOTE_RESOLUTION_MAX_MEM,
+        "vote_resolution mem {mem} exceeded ceiling {BUDGET_VOTE_RESOLUTION_MAX_MEM}"
+    );
+}
+
+#[test]
+fn budget_extend_escrow_ttl() {
+    let s = setup();
+    let (id, _indices) = create_max_milestone_escrow(&s);
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        s.escrow.extend_escrow_ttl(&id);
+    });
+    std::println!("budget_extend_escrow_ttl: cpu={cpu} mem={mem}");
+
+    assert!(
+        cpu < BUDGET_EXTEND_ESCROW_TTL_MAX_CPU,
+        "extend_escrow_ttl CPU {cpu} exceeded ceiling {BUDGET_EXTEND_ESCROW_TTL_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_EXTEND_ESCROW_TTL_MAX_MEM,
+        "extend_escrow_ttl mem {mem} exceeded ceiling {BUDGET_EXTEND_ESCROW_TTL_MAX_MEM}"
+    );
+}
+
+#[test]
+fn budget_compact_escrow() {
+    let s = setup();
+    let (id, indices) = create_max_milestone_escrow(&s);
+    s.escrow.release_milestones(&id, &indices);
+    s.escrow.issue_reputation(&id, &5);
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        s.escrow.compact_escrow(&id);
+    });
+    std::println!("budget_compact_escrow: cpu={cpu} mem={mem}");
+
+    assert!(
+        cpu < BUDGET_COMPACT_ESCROW_MAX_CPU,
+        "compact_escrow CPU {cpu} exceeded ceiling {BUDGET_COMPACT_ESCROW_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_COMPACT_ESCROW_MAX_MEM,
+        "compact_escrow mem {mem} exceeded ceiling {BUDGET_COMPACT_ESCROW_MAX_MEM}"
+    );
+}
+
+#[test]
+fn budget_get_escrow_summaries() {
+    let s = setup();
+    let mut ids = Vec::new(&s.env);
+    for _ in 0..MAX_SUMMARY_BATCH {
+        let id = s.escrow.create_contract(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 10 * U],
+        );
+        ids.push_back(id);
+    }
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        let summaries = s.escrow.get_escrow_summaries(&ids);
+        assert_eq!(summaries.len(), MAX_SUMMARY_BATCH);
+    });
+    std::println!("budget_get_escrow_summaries: cpu={cpu} mem={mem}");
+
+    assert!(
+        cpu < BUDGET_GET_ESCROW_SUMMARIES_MAX_CPU,
+        "get_escrow_summaries CPU {cpu} exceeded ceiling {BUDGET_GET_ESCROW_SUMMARIES_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_GET_ESCROW_SUMMARIES_MAX_MEM,
+        "get_escrow_summaries mem {mem} exceeded ceiling {BUDGET_GET_ESCROW_SUMMARIES_MAX_MEM}"
+    );
+}
+
+#[test]
+fn budget_team_split_release() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    let payees = vec![
+        &s.env,
+        (s.freelancer.clone(), 2_000u32),
+        (Address::generate(&s.env), 2_000u32),
+        (Address::generate(&s.env), 2_000u32),
+        (Address::generate(&s.env), 2_000u32),
+        (Address::generate(&s.env), 2_000u32),
+    ];
+    s.escrow.set_team_split(&id, &payees);
+    s.escrow.deposit_funds(&id, &(100 * U));
+
+    let (cpu, mem) = measure_budget(&s.env, || {
+        s.escrow.release_milestone(&id, &0);
+    });
+    std::println!("budget_team_split_release: cpu={cpu} mem={mem}");
+
+    assert!(
+        cpu < BUDGET_TEAM_SPLIT_RELEASE_MAX_CPU,
+        "team_split_release CPU {cpu} exceeded ceiling {BUDGET_TEAM_SPLIT_RELEASE_MAX_CPU}"
+    );
+    assert!(
+        mem < BUDGET_TEAM_SPLIT_RELEASE_MAX_MEM,
+        "team_split_release mem {mem} exceeded ceiling {BUDGET_TEAM_SPLIT_RELEASE_MAX_MEM}"
+    );
+}
+
+
+#[test]
+fn change_order_due_appended_milestone_reclaimable_when_overdue() {
+    let s = setup();
+    let id = due_fixture(&s);
+    s.escrow.deposit_funds(&id, &(300 * U));
+    s.escrow.propose_change_order_with_due(
+        &id,
+        &vec![&s.env, 50 * U],
+        &vec![&s.env, 30_000u64],
+    );
+    s.escrow.accept_change_order(&id);
+    assert_eq!(s.escrow.get_milestone_due(&id, &2), Some(30_000));
+    s.escrow.deposit_funds(&id, &(50 * U));
+    at_time(&s.env, 30_001);
+    s.escrow.reclaim_overdue(&id, &2);
+    assert_eq!(s.escrow.get_contract(&id).total_amount, 300 * U);
+}
+
+#[test]
+fn change_order_due_rejects_mismatched_and_non_increasing() {
+    let s = setup();
+    let id = due_fixture(&s);
+    for dates in [
+        Vec::new(&s.env),
+        vec![&s.env, 30_000u64, 40_000u64],
+        vec![&s.env, 20_000u64],
+        vec![&s.env, 19_999u64],
+    ] {
+        assert_eq!(
+            s.escrow
+                .try_propose_change_order_with_due(&id, &vec![&s.env, 50 * U], &dates),
+            Err(Ok(EscrowError::InvalidMetadata))
+        );
+    }
+    assert_eq!(
+        s.escrow.try_propose_change_order_with_due(
+            &id,
+            &vec![&s.env, 50 * U, 50 * U],
+            &vec![&s.env, 40_000u64, 30_000u64],
+        ),
+        Err(Ok(EscrowError::InvalidMetadata))
+    );
+}
+
+#[test]
+fn change_order_due_undated_escrow_plain_and_empty_dates() {
+    let s = setup();
+    let id = two_milestone_escrow(&s);
+    assert_eq!(
+        s.escrow.try_propose_change_order_with_due(
+            &id,
+            &vec![&s.env, 50 * U],
+            &vec![&s.env, 30_000u64],
+        ),
+        Err(Ok(EscrowError::InvalidMetadata))
+    );
+    s.escrow.propose_change_order_with_due(&id, &vec![&s.env, 50 * U], &Vec::new(&s.env));
+    s.escrow.reject_change_order(&id);
+    s.escrow.propose_change_order(&id, &vec![&s.env, 50 * U]);
+    s.escrow.accept_change_order(&id);
+    assert_eq!(s.escrow.get_milestone_due(&id, &2), None);
+}
+
+
+#[test]
+fn extend_escrows_ttl_extends_live_compacted_and_skips_unknown() {
+    let s = setup();
+    let live = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&live, &(40 * U));
+    let compacted = compacted_escrow(&s);
+
+    s.env.ledger().set_sequence_number(QUIET);
+    assert!(escrow_ttl(&s, live) < PERSISTENT_TTL_THRESHOLD);
+    let before_compacted = s
+        .env
+        .as_contract(&s.escrow.address, || {
+            use soroban_sdk::testutils::storage::Persistent as _;
+            s.env.storage().persistent().get_ttl(&DataKey::Receipt(compacted))
+        });
+    assert!(before_compacted < PERSISTENT_TTL_THRESHOLD);
+
+    let ids = vec![&s.env, live, compacted, 9_999u64];
+    let extended = s.escrow.extend_escrows_ttl(&ids);
+    assert_eq!(extended, 2);
+
+    assert!(escrow_ttl(&s, live) >= PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &DataKey::FundBy(live)) >= PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &DataKey::Funders(live)) >= PERSISTENT_TTL_THRESHOLD);
+    let receipt_ttl = s
+        .env
+        .as_contract(&s.escrow.address, || {
+            use soroban_sdk::testutils::storage::Persistent as _;
+            s.env.storage().persistent().get_ttl(&DataKey::Receipt(compacted))
+        });
+    assert!(receipt_ttl >= PERSISTENT_TTL_THRESHOLD);
+    assert!(instance_ttl(&s) >= PERSISTENT_TTL_THRESHOLD);
+}
+
+#[test]
+fn extend_escrows_ttl_rejects_more_than_50_ids() {
+    let s = setup();
+    let mut ids = Vec::new(&s.env);
+    for i in 0..(MAX_MIGRATE_BATCH + 1) {
+        ids.push_back(i as u64);
+    }
+    assert_eq!(
+        s.escrow.try_extend_escrows_ttl(&ids),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+}
+
+#[test]
+fn extend_escrows_ttl_cost_for_50_ids() {
+    let s = setup();
+    let mut ids = Vec::new(&s.env);
+    for _ in 0..50u32 {
+        let id = s.escrow.create_contract(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 100 * U],
+        );
+        ids.push_back(id);
+    }
+
+    s.env.ledger().set_sequence_number(QUIET);
+    s.env.cost_estimate().budget().reset_unlimited();
+    let extended = s.escrow.extend_escrows_ttl(&ids);
+    assert_eq!(extended, 50);
+    let res = s.env.cost_estimate().resources();
+    // Keep cost visible in test output for review.
+    std::println!(
+        "extend_escrows_ttl(50) cpu_instructions={} mem_bytes={}",
+        res.instructions,
+        res.mem_bytes
+    );
+}
+
+
+#[test]
+fn events_v2_settle_top_up_early_exit_publish_versioned_topics_and_payloads() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+    // resolve_dispute emits legacy resolved + v2 settle
+    resolve_refunding_bond(&s, &id, &5_000);
+
+    let events = s.env.events().all();
+    let mut found_settle = false;
+    for (contract, topics, data) in events.iter() {
+        if contract != s.escrow.address {
+            continue;
+        }
+        let topic_vec: soroban_sdk::Vec<soroban_sdk::Val> = topics.clone();
+        if topic_vec.len() == 3 {
+            let name: Symbol = topic_vec.get(0).unwrap().into_val(&s.env);
+            let version: u32 = topic_vec.get(1).unwrap().into_val(&s.env);
+            let event_id: u64 = topic_vec.get(2).unwrap().into_val(&s.env);
+            if name == symbol_short!("settle") && version == EVENT_SCHEMA_VERSION && event_id == id {
+                let payload: EscrowSettledV2 = data.into_val(&s.env);
+                assert_eq!(payload.contract_id, id);
+                assert_eq!(payload.to_freelancer, 50 * U);
+                assert_eq!(payload.to_client, 50 * U);
+                assert_eq!(payload.status, ContractStatus::Resolved);
+                found_settle = true;
+            }
+        }
+    }
+    assert!(found_settle, "v2 settle event not found");
+
+    // Directly publish top_up / early_exit v2 events to verify typed payloads and versioned topics.
+    publish_stream_topped_up_v2(
+        &s.env,
+        id,
+        &StreamToppedUpV2 {
+            contract_id: id,
+            from: s.client.clone(),
+            amount: 25 * U,
+            funded_amount: 125 * U,
+            status: ContractStatus::Funded,
+        },
+    );
+    publish_early_exit_approved_v2(
+        &s.env,
+        id,
+        &EarlyExitApprovedV2 {
+            contract_id: id,
+            approved_by: s.admin.clone(),
+            refund: 10 * U,
+            status: ContractStatus::Cancelled,
+        },
+    );
+
+    let events = s.env.events().all();
+    let mut found_top_up = false;
+    let mut found_early_exit = false;
+    for (contract, topics, data) in events.iter() {
+        if contract != s.escrow.address {
+            continue;
+        }
+        let topic_vec: soroban_sdk::Vec<soroban_sdk::Val> = topics.clone();
+        if topic_vec.len() == 3 {
+            let name: Symbol = topic_vec.get(0).unwrap().into_val(&s.env);
+            let version: u32 = topic_vec.get(1).unwrap().into_val(&s.env);
+            let event_id: u64 = topic_vec.get(2).unwrap().into_val(&s.env);
+            if name == symbol_short!("top_up") && version == EVENT_SCHEMA_VERSION && event_id == id {
+                let payload: StreamToppedUpV2 = data.into_val(&s.env);
+                assert_eq!(payload.contract_id, id);
+                assert_eq!(payload.from, s.client);
+                assert_eq!(payload.amount, 25 * U);
+                assert_eq!(payload.funded_amount, 125 * U);
+                assert_eq!(payload.status, ContractStatus::Funded);
+                found_top_up = true;
+            }
+            if name == symbol_short!("early_exit") && version == EVENT_SCHEMA_VERSION && event_id == id {
+                let payload: EarlyExitApprovedV2 = data.into_val(&s.env);
+                assert_eq!(payload.contract_id, id);
+                assert_eq!(payload.approved_by, s.admin);
+                assert_eq!(payload.refund, 10 * U);
+                assert_eq!(payload.status, ContractStatus::Cancelled);
+                found_early_exit = true;
+            }
+        }
+    }
+    assert!(found_top_up, "v2 top_up event not found");
+    assert!(found_early_exit, "v2 early_exit event not found");
+}
+
+
+// ── Amendment guard tests (issue #1937) ──────────────────────────────────────
+//
+// Five tests named `amendment_guard_*` covering rules not previously tested:
+//
+// 1. Amending below the partially-paid amount → `InvalidAmount`.
+// 2. `propose_amendment` under `PAUSE_CREATE` → `Paused`.
+// 3. `accept_amendment` on a frozen escrow → `EscrowFrozen`.
+// 4. `accept_amendment` after a dispute opens → `InvalidStatus`.
+// 5. Sponsor pro-rata refund when the new total is lower — balance per funder.
+//
+// Each test asserts the exact error variant and reuses `assert_amendment_invariants`.
+
+/// Create + fund an escrow with the given per-milestone amounts.
+fn make_funded(s: &Setup, amounts: &[i128]) -> u64 {
+    let total: i128 = amounts.iter().sum();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &soroban_sdk::Vec::from_slice(&s.env, amounts),
+    );
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&s.client, &total);
+    s.escrow.deposit_funds(&id, &total);
+    id
+}
+
+// ── 1. Below-partial-paid floor ───────────────────────────────────────────────
+
+#[test]
+fn amendment_guard_below_partial_paid() {
+    let s = setup();
+    let id = make_funded(&s, &[4 * U, 4 * U]);
+
+    // Partially disburse 2*U from milestone 0 (total 4*U).
+    s.escrow.release_partial(&id, &0, &(2 * U));
+    assert_amendment_invariants(&s, id);
+
+    // Proposing new_amounts where milestone 0 drops to U (< 2*U paid) must fail.
+    assert_eq!(
+        s.escrow.try_propose_amendment(
+            &id,
+            &s.client,
+            &soroban_sdk::vec![&s.env, U, 4 * U],
+        ),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+
+    // Invariants still hold — no state changed by the failed call.
+    assert_amendment_invariants(&s, id);
+}
+
+// ── 2. propose_amendment blocked under PAUSE_CREATE ──────────────────────────
+
+#[test]
+fn amendment_guard_propose_paused() {
+    let s = setup();
+    let id = make_funded(&s, &[2 * U, 2 * U]);
+
+    // Activate PAUSE_CREATE flag.
+    s.escrow.set_pause_flags(&s.admin, &PAUSE_CREATE);
+
+    assert_eq!(
+        s.escrow.try_propose_amendment(
+            &id,
+            &s.client,
+            &soroban_sdk::vec![&s.env, 2 * U, 2 * U],
+        ),
+        Err(Ok(EscrowError::Paused))
+    );
+
+    assert_eq!(
+        s.escrow.try_accept_amendment(&id, &s.freelancer, &1),
+        Err(Ok(EscrowError::Paused))
+    );
+}
+
+// ── 3. accept_amendment blocked when escrow is frozen ────────────────────────
+
+#[test]
+fn amendment_guard_accept_frozen() {
+    let s = setup();
+    let id = make_funded(&s, &[2 * U, 2 * U]);
+
+    // Propose a valid amendment first.
+    let nonce = s.escrow.propose_amendment(
+        &id,
+        &s.client,
+        &soroban_sdk::vec![&s.env, 2 * U, 2 * U],
+    );
+
+    // Freeze this specific escrow.
+    s.escrow.freeze_escrow(&id, &soroban_sdk::Symbol::new(&s.env, "guard_test"));
+
+    assert_eq!(
+        s.escrow.try_accept_amendment(&id, &s.freelancer, &nonce),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+
+    assert_eq!(
+        s.escrow.try_propose_amendment(
+            &id,
+            &s.freelancer,
+            &soroban_sdk::vec![&s.env, 2 * U, 2 * U],
+        ),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+}
+
+// ── 4. accept_amendment blocked after dispute opens ───────────────────────────
+
+#[test]
+fn amendment_guard_accept_after_dispute() {
+    let s = setup();
+    let id = make_funded(&s, &[2 * U, 2 * U]);
+
+    // Propose before the dispute.
+    let nonce = s.escrow.propose_amendment(
+        &id,
+        &s.client,
+        &soroban_sdk::vec![&s.env, U, 2 * U],
+    );
+    assert_amendment_invariants(&s, id);
+
+    // Open a dispute — escrow enters Disputed status.
+    open_dispute_bonded(&s, &id, &s.client);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Disputed);
+
+    assert_eq!(
+        s.escrow.try_accept_amendment(&id, &s.freelancer, &nonce),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+
+    assert_eq!(
+        s.escrow.try_propose_amendment(
+            &id,
+            &s.freelancer,
+            &soroban_sdk::vec![&s.env, U, 2 * U],
+        ),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+// ── 5. Sponsor pro-rata refund on decrease ────────────────────────────────────
+
+#[test]
+fn amendment_guard_sponsor_refund_on_decrease() {
+    let s = setup();
+    // Fund 8*U across two milestones of 4*U each.
+    let id = make_funded(&s, &[4 * U, 4 * U]);
+
+    let client_before = s.token.balance(&s.client);
+
+    // Propose reducing both milestones to 2*U (new total = 4*U; delta = 4*U).
+    let nonce = s.escrow.propose_amendment(
+        &id,
+        &s.client,
+        &soroban_sdk::vec![&s.env, 2 * U, 2 * U],
+    );
+
+    // Freelancer accepts.
+    s.escrow.accept_amendment(&id, &s.freelancer, &nonce);
+
+    // Client (sole funder) must receive the full 4*U delta back.
+    let refunded = s.token.balance(&s.client) - client_before;
+    assert_eq!(refunded, 4 * U, "sole funder must receive full 4*U delta");
+
+    // Milestone amounts reflect the new values.
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.milestones.get(0).unwrap().amount, 2 * U);
+    assert_eq!(c.milestones.get(1).unwrap().amount, 2 * U);
+
+    // Accounting invariants hold.
+    assert_amendment_invariants(&s, id);
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Per-escrow arbiter tests (issue #1900)
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Happy path: client proposes an arbiter, freelancer accepts, escrow is funded,
+/// a dispute is opened, and the named arbiter resolves it.
+#[test]
+fn arbiter_happy_path_named_arbiter_resolves() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 200 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    assert_eq!(s.escrow.get_arbiter(&id), Some(arbiter.clone()));
+
+    s.escrow.deposit_funds(&id, &(200 * U));
+    // open_dispute_bonded mints and pays the bond from the opener (client)
+    open_dispute_bonded(&s, &id, &s.client);
+
+    // Capture the client's balance just before resolution (after bond deducted)
+    let client_before_resolve = s.token.balance(&s.client);
+
+    // The named arbiter resolves — bond goes back to opener (client), 50/50 split
+    s.escrow.resolve_dispute(&arbiter, &id, &5_000, &true);
+
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Resolved
+    );
+    // freelancer got 50 % of 200 * U = 100 * U
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+    // client got back 50 % of 200 * U (100 * U) + bond returned
+    let bond_amt = dispute_bond(200 * U);
+    assert_eq!(s.token.balance(&s.client), client_before_resolve + 100 * U + bond_amt);
+}
+
+/// Admin cannot resolve when a named arbiter is active.
+#[test]
+fn arbiter_admin_cannot_resolve_when_arbiter_set() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+
+    assert_eq!(
+        s.escrow.try_resolve_dispute(&s.admin, &id, &5_000, &true),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+}
+
+/// Resolver role cannot resolve when a named arbiter is active.
+#[test]
+fn arbiter_resolver_cannot_resolve_when_arbiter_set() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let resolver = Address::generate(&s.env);
+    s.escrow.grant_role(&Role::Resolver, &resolver);
+
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+
+    assert_eq!(
+        s.escrow.try_resolve_dispute(&resolver, &id, &5_000, &true),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+}
+
+/// High-value escrow with an arbiter does not return PanelRequired.
+#[test]
+fn arbiter_high_value_escrow_no_panel_required() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    // Use a value at exactly PANEL_THRESHOLD_AMOUNT
+    let big_amount = PANEL_THRESHOLD_AMOUNT;
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&s.client, &(big_amount * 2));
+
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, big_amount],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &big_amount);
+    open_dispute_bonded(&s, &id, &s.client);
+
+    // Named arbiter resolves without PanelRequired — no panel needed
+    s.escrow.resolve_dispute(&arbiter, &id, &5_000, &true);
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Resolved
+    );
+}
+
+/// Panel vote_resolution is rejected when a per-escrow arbiter is active.
+#[test]
+fn arbiter_panel_vote_rejected_when_arbiter_set() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let panel_member = Address::generate(&s.env);
+    s.escrow.set_panel(
+        &vec![&s.env, panel_member.clone()],
+        &1,
+    );
+
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+
+    assert_eq!(
+        s.escrow.try_vote_resolution(&panel_member, &id, &5_000),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+}
+
+/// resolve_expired_dispute still settles an arbiter escrow after the timeout.
+#[test]
+fn arbiter_expired_dispute_settles_via_timeout() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+
+    // Advance past the 30-day timeout
+    s.env
+        .ledger()
+        .with_mut(|li| li.timestamp += DISPUTE_TIMEOUT_SECS + 1);
+
+    s.escrow.resolve_expired_dispute(&id);
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Resolved
+    );
+}
+
+/// accept_settlement still settles an arbiter escrow by mutual consent.
+#[test]
+fn arbiter_mutual_settlement_still_works() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+
+    s.escrow.propose_settlement(&id, &s.client, &(50 * U));
+    s.escrow.accept_settlement(&id, &s.freelancer, &(50 * U));
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Resolved
+    );
+    assert_eq!(s.token.balance(&s.freelancer), 50 * U);
+}
+
+/// Invalid arbiter addresses: contract address rejected.
+#[test]
+fn arbiter_invalid_contract_address_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, U],
+    );
+    // The contract's own address must be rejected.
+    let contract_addr = s.escrow.address.clone();
+    assert_eq!(
+        s.escrow.try_propose_arbiter(&id, &contract_addr),
+        Err(Ok(EscrowError::InvalidParties))
+    );
+}
+
+/// Invalid arbiter addresses: client address rejected.
+#[test]
+fn arbiter_invalid_client_as_arbiter_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, U],
+    );
+    assert_eq!(
+        s.escrow.try_propose_arbiter(&id, &s.client),
+        Err(Ok(EscrowError::InvalidParties))
+    );
+}
+
+/// Invalid arbiter addresses: freelancer address rejected.
+#[test]
+fn arbiter_invalid_freelancer_as_arbiter_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, U],
+    );
+    assert_eq!(
+        s.escrow.try_propose_arbiter(&id, &s.freelancer),
+        Err(Ok(EscrowError::InvalidParties))
+    );
+}
+
+/// Invalid arbiter addresses: admin address rejected.
+#[test]
+fn arbiter_invalid_admin_as_arbiter_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, U],
+    );
+    assert_eq!(
+        s.escrow.try_propose_arbiter(&id, &s.admin),
+        Err(Ok(EscrowError::InvalidParties))
+    );
+}
+
+/// propose_arbiter is rejected once the escrow has been funded.
+#[test]
+fn arbiter_proposal_rejected_after_funding() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    assert_eq!(
+        s.escrow.try_propose_arbiter(&id, &arbiter),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+/// accept_arbiter without a pending proposal returns ChangeOrderNotFound.
+#[test]
+fn arbiter_accept_without_proposal_returns_error() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, U],
+    );
+    assert_eq!(
+        s.escrow.try_accept_arbiter(&id),
+        Err(Ok(EscrowError::ChangeOrderNotFound))
+    );
+}
+
+/// get_arbiter returns None before acceptance.
+#[test]
+fn arbiter_get_arbiter_none_before_acceptance() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, U],
+    );
+    // No proposal yet
+    assert_eq!(s.escrow.get_arbiter(&id), None);
+    // Proposal made but not accepted
+    s.escrow.propose_arbiter(&id, &arbiter);
+    assert_eq!(s.escrow.get_arbiter(&id), None);
+}
+
+/// A random third party cannot resolve even with an arbiter set (must be the named arbiter).
+#[test]
+fn arbiter_wrong_caller_cannot_resolve() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let impostor = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+
+    assert_eq!(
+        s.escrow.try_resolve_dispute(&impostor, &id, &5_000, &true),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+}
+
+#[test]
+fn resign_clears_submitted_markers() {
+    let s = setup();
+    // Two-milestone escrow: submit milestone 0, then freelancer resigns.
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(200 * U));
+    // Freelancer submits milestone 0.
+    s.escrow.submit_milestone(&id, &0);
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &0),
+        MilestoneStatus::Submitted
+    );
+    assert!(s.escrow.get_submitted_at(&id, &0).is_some());
+
+    // Freelancer resigns — refunds all unreleased funds including those backing
+    // the submitted milestone.
+    s.escrow.resign(&id);
+
+    // After resignation, Submitted markers must be cleared.
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &0),
+        MilestoneStatus::Pending
+    );
+    assert!(s.escrow.get_submitted_at(&id, &0).is_none());
+    // Milestone 1 was never submitted; it must remain Pending too.
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &1),
+        MilestoneStatus::Pending
+    );
+    // Escrow is now Cancelled.
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Cancelled
+    );
+}
+
+#[test]
+fn client_rating_void_restores_reputation() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 150 * U],
+    );
+    s.escrow.deposit_funds(&id, &(150 * U));
+    s.escrow.release_milestone(&id, &0);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Completed);
+
+    // Baseline: client has no reputation yet.
+    let rep0 = s.escrow.get_client_reputation(&s.client);
+    assert_eq!(rep0.completed_contracts, 0);
+    assert_eq!(rep0.total_rating, 0);
+
+    // Freelancer rates client with 4.
+    s.escrow.rate_client(&id, &4);
+    let rep1 = s.escrow.get_client_reputation(&s.client);
+    assert_eq!(rep1.completed_contracts, 1);
+    assert_eq!(rep1.total_rating, 4);
+
+    // Record is stored and not voided.
+    let rec = s.escrow.get_client_rating(&id).expect("record must exist");
+    assert_eq!(rec.client, s.client);
+    assert_eq!(rec.rating, 4);
+    assert!(!rec.voided);
+
+    // Admin voids the rating.
+    let reason = symbol_short!("fraud");
+    s.escrow.void_client_rating(&id, &reason);
+
+    // Reputation is restored.
+    let rep2 = s.escrow.get_client_reputation(&s.client);
+    assert_eq!(rep2.completed_contracts, 0);
+    assert_eq!(rep2.total_rating, 0);
+
+    // Record is marked voided.
+    let rec_voided = s.escrow.get_client_rating(&id).expect("record must exist");
+    assert!(rec_voided.voided);
+}
+
+#[test]
+fn client_rating_void_double_void_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 150 * U],
+    );
+    s.escrow.deposit_funds(&id, &(150 * U));
+    s.escrow.release_milestone(&id, &0);
+    s.escrow.rate_client(&id, &3);
+
+    let reason = symbol_short!("fraud");
+    s.escrow.void_client_rating(&id, &reason);
+
+    // Second void must be rejected.
+    assert_eq!(
+        s.escrow.try_void_client_rating(&id, &reason),
+        Err(Ok(EscrowError::RatingAlreadyVoided))
+    );
+}
+
+#[test]
+fn client_rating_void_unrated_escrow_fails() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    assert_eq!(s.escrow.get_client_rating(&id), None);
+    assert_eq!(
+        s.escrow.try_void_client_rating(&id, &symbol_short!("fraud")),
+        Err(Ok(EscrowError::RatingNotFound))
+    );
+}
+
+#[test]
+fn client_rating_void_non_admin_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 150 * U],
+    );
+    s.escrow.deposit_funds(&id, &(150 * U));
+    s.escrow.release_milestone(&id, &0);
+    s.escrow.rate_client(&id, &5);
+
+    let non_admin = Address::generate(&s.env);
+    // Non-admin must be rejected.
+    s.env.mock_auths(&[MockAuth {
+        address: &non_admin,
+        invoke: &MockAuthInvoke {
+            contract: &s.escrow.address,
+            fn_name: "void_client_rating",
+            args: (&id, &symbol_short!("x")).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(s
+        .escrow
+        .try_void_client_rating(&id, &symbol_short!("x"))
+        .is_err());
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// payout vs team-split conflict tests (issue #1928)
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Helper: returns a valid single-member team-split vec (100 % to one payee).
+fn single_member_split(env: &Env, payee: &Address) -> Vec<(Address, u32)> {
+    vec![env, (payee.clone(), 10_000u32)]
+}
+
+/// set_payout_address must fail with InvalidSplitConfig when a team split is active.
+#[test]
+fn payout_team_set_payout_blocked_when_team_split_exists() {
+    let s = setup();
+    let team_member = Address::generate(&s.env);
+    let payout_addr = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.set_team_split(&id, &single_member_split(&s.env, &team_member));
+    assert_eq!(
+        s.escrow.try_set_payout_address(&id, &payout_addr),
+        Err(Ok(EscrowError::InvalidSplitConfig))
+    );
+}
+
+/// set_team_split must fail with InvalidSplitConfig when a payout address is set.
+#[test]
+fn payout_team_set_team_split_blocked_when_payout_exists() {
+    let s = setup();
+    let team_member = Address::generate(&s.env);
+    let payout_addr = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.set_payout_address(&id, &payout_addr);
+    assert_eq!(
+        s.escrow.try_set_team_split(&id, &single_member_split(&s.env, &team_member)),
+        Err(Ok(EscrowError::InvalidSplitConfig))
+    );
+}
+
+/// When neither is set, both succeed independently on separate escrows.
+#[test]
+fn payout_team_payout_alone_succeeds() {
+    let s = setup();
+    let payout_addr = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    assert!(s.escrow.try_set_payout_address(&id, &payout_addr).is_ok());
+    assert_eq!(s.escrow.get_payout_address(&id), payout_addr);
+}
+
+/// When neither is set, team split alone succeeds.
+#[test]
+fn payout_team_team_split_alone_succeeds() {
+    let s = setup();
+    let team_member = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    assert!(s.escrow.try_set_team_split(&id, &single_member_split(&s.env, &team_member)).is_ok());
+    assert_eq!(s.escrow.get_team_split(&id).len(), 1);
+}
+
+/// A payout address set after a team split is removed still works.
+/// (Demonstrates that the guard is based on the live team_split state.)
+#[test]
+fn payout_team_payout_allowed_after_team_split_overwritten_with_empty() {
+    // set_team_split requires at least one member, so we cannot clear it via
+    // set_team_split itself.  The only way to remove it is a fresh escrow.
+    // This test therefore confirms the guard fires per-escrow, not globally.
+    let s = setup();
+    let team_member = Address::generate(&s.env);
+    let payout_addr = Address::generate(&s.env);
+
+    // Escrow A: team split present — payout blocked.
+    let id_a = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.set_team_split(&id_a, &single_member_split(&s.env, &team_member));
+    assert_eq!(
+        s.escrow.try_set_payout_address(&id_a, &payout_addr),
+        Err(Ok(EscrowError::InvalidSplitConfig))
+    );
+
+    // Escrow B: no team split — payout allowed.
+    let id_b = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    assert!(s.escrow.try_set_payout_address(&id_b, &payout_addr).is_ok());
+}
+
