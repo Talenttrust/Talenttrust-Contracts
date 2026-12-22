@@ -87,6 +87,8 @@ pub const PANEL_THRESHOLD_AMOUNT: i128 = 1_000_000_000_000;
 pub const PANEL_MAX_MEMBERS: u32 = 7;
 /// Maximum number of distinct funders per escrow (`deposit_from` / `deposit_funds`).
 pub const MAX_FUNDERS: u32 = 10;
+/// Maximum number of release approvers an organisation client may configure.
+pub const MAX_APPROVERS: u32 = 7;
 /// Threshold for dispute outcome accounting (5,000 basis points, or 50%).
 /// In dispute resolution, if freelancer_bps >= DISPUTE_WIN_THRESHOLD_BPS,
 /// the outcome is counted as a win for the freelancer and a loss for the client; otherwise, the reverse.
@@ -456,6 +458,24 @@ pub struct BatchReleaseEvent {
     pub total: i128,
 }
 
+/// `(1, "approvers", id)` — the client configured M-of-N release approvers.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApproversSetEvent {
+    pub count: u32,
+    pub threshold: u32,
+}
+
+/// `(1, "approval", id)` — an approver signed off on a milestone release.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovalEvent {
+    pub index: u32,
+    pub approver: Address,
+    pub approvals: u32,
+    pub threshold: u32,
+}
+
 /// `(1, "deliver", id)` — the freelancer recorded a delivery hash for a milestone.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -644,6 +664,12 @@ enum DataKey {
     MaxOpenEscrows,
     /// Dispute evidence `(submitter, hash, submitted_at)` in submission order.
     Evidence(u64),
+    /// Configured release approvers for an escrow.
+    Approvers(u64),
+    /// Number of approver signatures required to release a milestone.
+    ApprovalThreshold(u64),
+    /// Approvers who have signed off on `(escrow id, milestone index)`.
+    Approvals(u64, u32),
 }
 
 #[contract]
@@ -694,6 +720,33 @@ fn set_role(env: &Env, role: Role, account: Address, member: bool) -> Result<(),
     env.events()
         .publish((symbol_short!("role_set"), role), (account, member));
     Ok(())
+}
+
+fn approvers_of(env: &Env, id: u64) -> Vec<Address> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Approvers(id))
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+fn has_approvers(env: &Env, id: u64) -> bool {
+    !approvers_of(env, id).is_empty()
+}
+
+fn approval_threshold(env: &Env, id: u64) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ApprovalThreshold(id))
+        .unwrap_or(0)
+}
+
+/// Removes pending approvals for every milestone of `id` (used on dispute).
+fn clear_all_approvals(env: &Env, id: u64, milestone_count: u32) {
+    for i in 0..milestone_count {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Approvals(id, i));
+    }
 }
 
 /// Current pause bitmask. Backwards compatible: with no stored flags, a
@@ -1120,6 +1173,57 @@ fn pay_out_with_fee(env: &Env, c: &EscrowContract, amount: i128, fee: i128) -> R
         transfer_checked(env, &c.token, &this, &payee(env, c), net)?;
     } else {
         distribute(env, &c.token, &payees, net)?;
+    }
+    Ok(())
+}
+
+/// Shared payout body for `release_milestone` and a threshold-reaching
+/// `approve_release`: pays the milestone's remaining amount (fee + team split
+/// included), marks it released, checks completion and emits release events.
+fn pay_milestone(env: &Env, c: &mut EscrowContract, index: u32) -> Result<(), EscrowError> {
+    let id = c.id;
+    let mut m = c
+        .milestones
+        .get(index)
+        .ok_or(EscrowError::MilestoneNotFound)?;
+    if m.released || is_reclaimed(env, id, index) {
+        return Err(EscrowError::MilestoneAlreadyReleased);
+    }
+    if is_sequential(env, id) && first_unreleased(c) != Some(index) {
+        return Err(EscrowError::OutOfOrder);
+    }
+    let paid = milestone_paid(env, id, index);
+    let remaining = m.amount - paid;
+    if c.funded_amount - c.released_amount < remaining {
+        return Err(EscrowError::InsufficientFunds);
+    }
+    let fee = pay_out(env, c, remaining)?;
+    m.released = true;
+    c.released_amount = c
+        .released_amount
+        .checked_add(remaining)
+        .ok_or(EscrowError::ArithmeticOverflow)?;
+    c.milestones.set(index, m.clone());
+    if paid > 0 {
+        clear_milestone_paid(env, id, index);
+    }
+    clear_submitted(env, id, index);
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Approvals(id, index));
+    let completed = c.milestones.iter().all(|x| x.released);
+    if completed {
+        transition(c, ContractStatus::Completed)?;
+        record_closed_at(env, c);
+    }
+    clear_settlement(env, id);
+    sub_liability(env, &c.token, remaining)?;
+    #[cfg(any(test, debug_assertions))]
+    assert_solvent(env, &c.token);
+    save(env, c);
+    events::release(env, c, index, remaining, &payee(env, c), c.released_amount, fee);
+    if completed {
+        events::completed(env, c);
     }
     Ok(())
 }
@@ -1645,6 +1749,7 @@ fn settle(
     c.funded_amount = c.released_amount;
     transition(&mut c, ContractStatus::Resolved)?;
     record_closed_at(env, &c);
+    clear_all_approvals(env, c.id, c.milestones.len());
     sub_liability(env, &c.token, held)?;
     #[cfg(any(test, debug_assertions))]
     assert_solvent(env, &c.token);
@@ -2866,6 +2971,9 @@ impl Escrow {
             clear_milestone_paid(&env, id, index);
         }
         clear_submitted(&env, id, index);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Approvals(id, index));
         let completed =
             c.status == ContractStatus::Funded && c.milestones.iter().all(|x| x.released);
         if completed {
@@ -2923,10 +3031,96 @@ impl Escrow {
             return Err(EscrowError::InvalidStatus);
         }
         c.client.require_auth();
+        if has_approvers(&env, id) {
+            return Err(EscrowError::Unauthorized);
+        }
         if !matches!(c.status, ContractStatus::Created | ContractStatus::Funded) {
             return Err(EscrowError::InvalidStatus);
         }
-        let mut m = c
+        pay_milestone(&env, &mut c, index)
+    }
+
+    /// Client configures M-of-N release approvers for an escrow. Only while
+    /// `Created` and before any deposit; `1 <= threshold <= approvers.len() <= 7`,
+    /// no duplicates, and neither the freelancer nor the contract may approve.
+    /// Once configured, direct client releases return `Unauthorized` and only
+    /// `approve_release` can pay a milestone.
+    /// Emits `(1, "approvers", id) -> ApproversSetEvent { count, threshold }`.
+    pub fn set_approvers(
+        env: Env,
+        id: u64,
+        approvers: Vec<Address>,
+        threshold: u32,
+    ) -> Result<(), EscrowError> {
+        require_not_paused(&env, PAUSE_CREATE)?;
+        let c = load(&env, id)?;
+        require_not_frozen(&env, id)?;
+        c.client.require_auth();
+        if is_stream(&env, id) {
+            return Err(EscrowError::InvalidStatus);
+        }
+        if c.status != ContractStatus::Created || c.funded_amount != 0 {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let len = approvers.len();
+        // Error enum is at its 50-case Soroban cap; reuse InvalidPanel for a bad
+        // approver configuration.
+        if threshold == 0 || threshold > len || len > MAX_APPROVERS {
+            return Err(EscrowError::InvalidPanel);
+        }
+        let this = env.current_contract_address();
+        for i in 0..len {
+            let a = approvers.get(i).unwrap();
+            if a == c.freelancer || a == this {
+                return Err(EscrowError::InvalidPanel);
+            }
+            for j in (i + 1)..len {
+                if a == approvers.get(j).unwrap() {
+                    return Err(EscrowError::InvalidPanel);
+                }
+            }
+        }
+        let key = DataKey::Approvers(id);
+        env.storage().persistent().set(&key, &approvers);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        let tkey = DataKey::ApprovalThreshold(id);
+        env.storage().persistent().set(&tkey, &threshold);
+        env.storage()
+            .persistent()
+            .extend_ttl(&tkey, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        events::approvers_set(&env, id, len, threshold);
+        Ok(())
+    }
+
+    /// A configured approver signs off on releasing milestone `index`. Each
+    /// approver counts at most once (repeat approvals are a no-op). The
+    /// approval that reaches the threshold clears the approvals and pays the
+    /// milestone through `pay_milestone` — the same path as `release_milestone`.
+    /// Emits `(1, "approval", id) -> ApprovalEvent` per new approval.
+    pub fn approve_release(
+        env: Env,
+        id: u64,
+        index: u32,
+        approver: Address,
+    ) -> Result<(), EscrowError> {
+        require_not_paused(&env, PAUSE_RELEASE)?;
+        let mut c = load(&env, id)?;
+        require_not_frozen(&env, id)?;
+        if is_stream(&env, id) {
+            return Err(EscrowError::InvalidStatus);
+        }
+        approver.require_auth();
+        let approvers = approvers_of(&env, id);
+        let threshold = approval_threshold(&env, id);
+        if threshold == 0 || !approvers.contains(&approver) {
+            return Err(EscrowError::Unauthorized);
+        }
+        if !matches!(c.status, ContractStatus::Created | ContractStatus::Funded) {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let m = c
             .milestones
             .get(index)
             .ok_or(EscrowError::MilestoneNotFound)?;
@@ -2936,38 +3130,47 @@ impl Escrow {
         if is_sequential(&env, id) && first_unreleased(&c) != Some(index) {
             return Err(EscrowError::OutOfOrder);
         }
-        // Only the remaining amount of a partially paid milestone is paid now.
-        let paid = milestone_paid(&env, id, index);
-        let remaining = m.amount - paid;
-        if c.funded_amount - c.released_amount < remaining {
-            return Err(EscrowError::InsufficientFunds);
+        let key = DataKey::Approvals(id, index);
+        let mut approvals: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+        if approvals.contains(&approver) {
+            return Ok(());
         }
-        let fee = pay_out(&env, &c, remaining)?;
-        m.released = true;
-        c.released_amount = c
-            .released_amount
-            .checked_add(remaining)
-            .ok_or(EscrowError::ArithmeticOverflow)?;
-        c.milestones.set(index, m.clone());
-        if paid > 0 {
-            clear_milestone_paid(&env, id, index);
+        approvals.push_back(approver.clone());
+        let count = approvals.len();
+        events::approval(&env, id, index, &approver, count, threshold);
+        if count >= threshold {
+            env.storage().persistent().remove(&key);
+            pay_milestone(&env, &mut c, index)
+        } else {
+            env.storage().persistent().set(&key, &approvals);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+            Ok(())
         }
-        clear_submitted(&env, id, index);
-        let completed = c.milestones.iter().all(|x| x.released);
-        if completed {
-            transition(&mut c, ContractStatus::Completed)?;
-            record_closed_at(&env, &c);
-        }
-        clear_settlement(&env, id);
-        sub_liability(&env, &c.token, remaining)?;
-        #[cfg(any(test, debug_assertions))]
-        assert_solvent(&env, &c.token);
-        save(&env, &c);
-        events::release(&env, &c, index, remaining, &payee(&env, &c), c.released_amount, fee);
-        if completed {
-            events::completed(&env, &c);
-        }
-        Ok(())
+    }
+
+    /// Configured release approvers for an escrow (empty when none are set).
+    pub fn get_approvers(env: Env, id: u64) -> Vec<Address> {
+        approvers_of(&env, id)
+    }
+
+    /// Number of approver signatures required to release a milestone (`0`
+    /// when approvers are not configured).
+    pub fn get_approval_threshold(env: Env, id: u64) -> u32 {
+        approval_threshold(&env, id)
+    }
+
+    /// Approvers who have signed off on `(id, index)` so far.
+    pub fn get_approvals(env: Env, id: u64, index: u32) -> Vec<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Approvals(id, index))
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     /// Client releases any portion of a milestone (e.g. 50% on draft, 50% on
@@ -2983,6 +3186,9 @@ impl Escrow {
             return Err(EscrowError::InvalidStatus);
         }
         c.client.require_auth();
+        if has_approvers(&env, id) {
+            return Err(EscrowError::Unauthorized);
+        }
         if !matches!(c.status, ContractStatus::Created | ContractStatus::Funded) {
             return Err(EscrowError::InvalidStatus);
         }
@@ -3017,6 +3223,9 @@ impl Escrow {
             c.milestones.set(index, m.clone());
             clear_milestone_paid(&env, id, index);
             clear_submitted(&env, id, index);
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Approvals(id, index));
             if c.milestones.iter().all(|x| x.released) {
                 transition(&mut c, ContractStatus::Completed)?;
                 record_closed_at(&env, &c);
@@ -3062,6 +3271,9 @@ impl Escrow {
             return Err(EscrowError::InvalidStatus);
         }
         c.client.require_auth();
+        if has_approvers(&env, id) {
+            return Err(EscrowError::Unauthorized);
+        }
         if !matches!(c.status, ContractStatus::Created | ContractStatus::Funded) {
             return Err(EscrowError::InvalidStatus);
         }
@@ -3131,6 +3343,9 @@ impl Escrow {
                 clear_milestone_paid(&env, id, index);
             }
             clear_submitted(&env, id, index);
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Approvals(id, index));
         }
         c.released_amount = c
             .released_amount
@@ -3272,6 +3487,7 @@ impl Escrow {
         );
         add_liability(&env, &c.token, bond)?;
         transition(&mut c, ContractStatus::Disputed)?;
+        clear_all_approvals(&env, id, c.milestones.len());
         save(&env, &c);
 
         // Increment disputes_opened for the caller using checked arithmetic
@@ -4418,6 +4634,8 @@ impl Escrow {
             DataKey::Stream(id),
             DataKey::Amendment(id),
             DataKey::AmendNonce(id),
+            DataKey::Approvers(id),
+            DataKey::ApprovalThreshold(id),
         ];
         for key in keys.iter() {
             extend_if_present(&env, key);
@@ -4428,6 +4646,7 @@ impl Escrow {
                 extend_if_present(&env, &DataKey::Delivery(id, i));
                 extend_if_present(&env, &DataKey::MilestonePaid(id, i));
                 extend_if_present(&env, &DataKey::MilestoneReclaimed(id, i));
+                extend_if_present(&env, &DataKey::Approvals(id, i));
             }
         }
         bump_instance(&env);
@@ -4890,6 +5109,8 @@ impl Escrow {
             DataKey::MilestoneDue(id),
             DataKey::DisputeOpenedAt(id),
             DataKey::Evidence(id),
+            DataKey::Approvers(id),
+            DataKey::ApprovalThreshold(id),
         ];
         for key in side_keys.iter() {
             env.storage().persistent().remove(key);
@@ -4899,6 +5120,7 @@ impl Escrow {
             env.storage().persistent().remove(&DataKey::Delivery(id, index));
             env.storage().persistent().remove(&DataKey::MilestonePaid(id, index));
             env.storage().persistent().remove(&DataKey::MilestoneReclaimed(id, index));
+            env.storage().persistent().remove(&DataKey::Approvals(id, index));
         }
         env.events().publish((symbol_short!("compact"), id), id);
         Ok(())
@@ -5348,6 +5570,34 @@ mod events {
                 completed_contracts: rep.completed_contracts,
                 total_rating: rep.total_rating,
                 weight,
+            },
+        );
+    }
+
+    /// Emits `(EVENT_SCHEMA_V, "approvers", id)` with an [`ApproversSetEvent`] payload.
+    pub fn approvers_set(env: &Env, id: u64, count: u32, threshold: u32) {
+        env.events().publish(
+            escrow_topic(symbol_short!("approvers"), id),
+            ApproversSetEvent { count, threshold },
+        );
+    }
+
+    /// Emits `(EVENT_SCHEMA_V, "approval", id)` with an [`ApprovalEvent`] payload.
+    pub fn approval(
+        env: &Env,
+        id: u64,
+        index: u32,
+        approver: &Address,
+        approvals: u32,
+        threshold: u32,
+    ) {
+        env.events().publish(
+            escrow_topic(symbol_short!("approval"), id),
+            ApprovalEvent {
+                index,
+                approver: approver.clone(),
+                approvals,
+                threshold,
             },
         );
     }
