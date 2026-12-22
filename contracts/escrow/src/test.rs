@@ -9480,7 +9480,9 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::AllowlistEnabled
         | DataKey::OpenCount(_)
         | DataKey::MaxOpenEscrows
-        | DataKey::Evidence(_) => {}
+        | DataKey::Evidence(_)
+        | DataKey::Arbiter(_)
+        | DataKey::PendingArbiter(_) => {}
     }
 }
 
@@ -11354,5 +11356,342 @@ fn stream_withdraw_and_stop_rejected_while_disputed() {
     assert_eq!(
         s.escrow.get_liability(&s.token.address),
         amount + dispute_bond(amount)
+    );
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Per-escrow arbiter tests (issue #1900)
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Happy path: client proposes an arbiter, freelancer accepts, escrow is funded,
+/// a dispute is opened, and the named arbiter resolves it.
+#[test]
+fn arbiter_happy_path_named_arbiter_resolves() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 200 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    assert_eq!(s.escrow.get_arbiter(&id), Some(arbiter.clone()));
+
+    s.escrow.deposit_funds(&id, &(200 * U));
+    // open_dispute_bonded mints and pays the bond from the opener (client)
+    open_dispute_bonded(&s, &id, &s.client);
+
+    // Capture the client's balance just before resolution (after bond deducted)
+    let client_before_resolve = s.token.balance(&s.client);
+
+    // The named arbiter resolves — bond goes back to opener (client), 50/50 split
+    s.escrow.resolve_dispute(&arbiter, &id, &5_000, &true);
+
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Resolved
+    );
+    // freelancer got 50 % of 200 * U = 100 * U
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+    // client got back 50 % of 200 * U (100 * U) + bond returned
+    let bond_amt = dispute_bond(200 * U);
+    assert_eq!(s.token.balance(&s.client), client_before_resolve + 100 * U + bond_amt);
+}
+
+/// Admin cannot resolve when a named arbiter is active.
+#[test]
+fn arbiter_admin_cannot_resolve_when_arbiter_set() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+
+    assert_eq!(
+        s.escrow.try_resolve_dispute(&s.admin, &id, &5_000, &true),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+}
+
+/// Resolver role cannot resolve when a named arbiter is active.
+#[test]
+fn arbiter_resolver_cannot_resolve_when_arbiter_set() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let resolver = Address::generate(&s.env);
+    s.escrow.grant_role(&Role::Resolver, &resolver);
+
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+
+    assert_eq!(
+        s.escrow.try_resolve_dispute(&resolver, &id, &5_000, &true),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+}
+
+/// High-value escrow with an arbiter does not return PanelRequired.
+#[test]
+fn arbiter_high_value_escrow_no_panel_required() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    // Use a value at exactly PANEL_THRESHOLD_AMOUNT
+    let big_amount = PANEL_THRESHOLD_AMOUNT;
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&s.client, &(big_amount * 2));
+
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, big_amount],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &big_amount);
+    open_dispute_bonded(&s, &id, &s.client);
+
+    // Named arbiter resolves without PanelRequired — no panel needed
+    s.escrow.resolve_dispute(&arbiter, &id, &5_000, &true);
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Resolved
+    );
+}
+
+/// Panel vote_resolution is rejected when a per-escrow arbiter is active.
+#[test]
+fn arbiter_panel_vote_rejected_when_arbiter_set() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let panel_member = Address::generate(&s.env);
+    s.escrow.set_panel(
+        &vec![&s.env, panel_member.clone()],
+        &1,
+    );
+
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+
+    assert_eq!(
+        s.escrow.try_vote_resolution(&panel_member, &id, &5_000),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+}
+
+/// resolve_expired_dispute still settles an arbiter escrow after the timeout.
+#[test]
+fn arbiter_expired_dispute_settles_via_timeout() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+
+    // Advance past the 30-day timeout
+    s.env
+        .ledger()
+        .with_mut(|li| li.timestamp += DISPUTE_TIMEOUT_SECS + 1);
+
+    s.escrow.resolve_expired_dispute(&id);
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Resolved
+    );
+}
+
+/// accept_settlement still settles an arbiter escrow by mutual consent.
+#[test]
+fn arbiter_mutual_settlement_still_works() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+
+    s.escrow.propose_settlement(&id, &s.client, &(50 * U));
+    s.escrow.accept_settlement(&id, &s.freelancer, &(50 * U));
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Resolved
+    );
+    assert_eq!(s.token.balance(&s.freelancer), 50 * U);
+}
+
+/// Invalid arbiter addresses: contract address rejected.
+#[test]
+fn arbiter_invalid_contract_address_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, U],
+    );
+    // The contract's own address must be rejected.
+    let contract_addr = s.escrow.address.clone();
+    assert_eq!(
+        s.escrow.try_propose_arbiter(&id, &contract_addr),
+        Err(Ok(EscrowError::InvalidParties))
+    );
+}
+
+/// Invalid arbiter addresses: client address rejected.
+#[test]
+fn arbiter_invalid_client_as_arbiter_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, U],
+    );
+    assert_eq!(
+        s.escrow.try_propose_arbiter(&id, &s.client),
+        Err(Ok(EscrowError::InvalidParties))
+    );
+}
+
+/// Invalid arbiter addresses: freelancer address rejected.
+#[test]
+fn arbiter_invalid_freelancer_as_arbiter_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, U],
+    );
+    assert_eq!(
+        s.escrow.try_propose_arbiter(&id, &s.freelancer),
+        Err(Ok(EscrowError::InvalidParties))
+    );
+}
+
+/// Invalid arbiter addresses: admin address rejected.
+#[test]
+fn arbiter_invalid_admin_as_arbiter_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, U],
+    );
+    assert_eq!(
+        s.escrow.try_propose_arbiter(&id, &s.admin),
+        Err(Ok(EscrowError::InvalidParties))
+    );
+}
+
+/// propose_arbiter is rejected once the escrow has been funded.
+#[test]
+fn arbiter_proposal_rejected_after_funding() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    assert_eq!(
+        s.escrow.try_propose_arbiter(&id, &arbiter),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+/// accept_arbiter without a pending proposal returns ChangeOrderNotFound.
+#[test]
+fn arbiter_accept_without_proposal_returns_error() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, U],
+    );
+    assert_eq!(
+        s.escrow.try_accept_arbiter(&id),
+        Err(Ok(EscrowError::ChangeOrderNotFound))
+    );
+}
+
+/// get_arbiter returns None before acceptance.
+#[test]
+fn arbiter_get_arbiter_none_before_acceptance() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, U],
+    );
+    // No proposal yet
+    assert_eq!(s.escrow.get_arbiter(&id), None);
+    // Proposal made but not accepted
+    s.escrow.propose_arbiter(&id, &arbiter);
+    assert_eq!(s.escrow.get_arbiter(&id), None);
+}
+
+/// A random third party cannot resolve even with an arbiter set (must be the named arbiter).
+#[test]
+fn arbiter_wrong_caller_cannot_resolve() {
+    let s = setup();
+    let arbiter = Address::generate(&s.env);
+    let impostor = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.propose_arbiter(&id, &arbiter);
+    s.escrow.accept_arbiter(&id);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    open_dispute_bonded(&s, &id, &s.client);
+
+    assert_eq!(
+        s.escrow.try_resolve_dispute(&impostor, &id, &5_000, &true),
+        Err(Ok(EscrowError::Unauthorized))
     );
 }
