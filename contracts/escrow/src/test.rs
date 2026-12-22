@@ -9363,6 +9363,47 @@ fn events_auth_doc_matches_source_event_topics() {
     }
 }
 
+#[test]
+fn indexer_schema_doc_lists_every_publish_topic() {
+    const SRC: &str = include_str!("lib.rs");
+    const DOC: &str = include_str!("../../../docs/escrow/indexer-schema.md");
+
+    for stale in ["get_contract_summary", "get_finalization_record", "finalize"] {
+        assert!(!DOC.contains(stale), "stale reference: {stale}");
+    }
+
+    let heading = "\n## Event topics and payloads\n";
+    let start = DOC
+        .find(heading)
+        .expect("missing `Event topics and payloads` section");
+    let rest = &DOC[start + heading.len()..];
+    let section = &rest[..rest.find("\n## ").unwrap_or(rest.len())];
+    let rows = section.lines().filter(|l| l.starts_with("| `(")).count();
+
+    let mut sites = 0;
+    let mut cursor = SRC;
+    while let Some(pos) = cursor.find(".publish(") {
+        let call = &cursor[pos + ".publish(".len()..];
+        let head = call.trim_start();
+        let versioned =
+            head.starts_with("(EVENT_SCHEMA_V") || head.starts_with("escrow_topic(");
+        let marker = "symbol_short!(\"";
+        let name_at = call.find(marker).expect("publish without a symbol topic") + marker.len();
+        let name = &call[name_at..name_at + call[name_at..].find('"').unwrap()];
+        let row = if versioned {
+            std::format!("| `(1, \"{name}\"")
+        } else {
+            std::format!("| `(\"{name}\"")
+        };
+        assert!(section.contains(&row), "indexer-schema.md has no row for {row}`");
+        sites += 1;
+        cursor = call;
+    }
+
+    assert!(sites > 0);
+    assert_eq!(rows, sites, "one table row per publish call in lib.rs");
+}
+
 // ============================================================================
 // Golden XDR storage serialization vectors
 // ============================================================================
