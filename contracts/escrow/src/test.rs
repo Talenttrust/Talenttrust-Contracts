@@ -92,6 +92,23 @@ fn open_milestone_dispute_bonded(s: &Setup, id: &u64, index: &u32, caller: &Addr
     s.escrow.open_milestone_dispute(id, index, caller);
 }
 
+fn cancel_funded(s: &Setup, id: &u64) {
+    s.escrow.request_cancel(id);
+    s.env
+        .ledger()
+        .with_mut(|li| li.timestamp += CANCEL_NOTICE_SECS);
+    s.escrow.cancel_contract(id);
+}
+
+fn cancel_requested_at(s: &Setup, id: u64) -> Option<u64> {
+    s.env.as_contract(&s.escrow.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .get(&DataKey::CancelRequestedAt(id))
+    })
+}
+
 /// Resolves as the admin returning the bond to the opener, then burns that
 /// refunded bond so the opener ends where the pre-bond flow left them.
 fn resolve_refunding_bond(s: &Setup, id: &u64, bps: &u32) {
@@ -182,7 +199,7 @@ fn dispute_split_and_cancel() {
         &vec![&s.env, 50 * U],
     );
     s.escrow.deposit_funds(&id2, &(50 * U));
-    s.escrow.cancel_contract(&id2);
+    cancel_funded(&s, &id2);
     assert_eq!(s.token.balance(&s.client), 900 * U);
     assert_eq!(
         s.escrow.get_contract(&id2).status,
@@ -681,7 +698,7 @@ fn rate_resolved_escrow_succeeds_once_and_cancelled_rejected() {
         &vec![&s.env, 50 * U],
     );
     s.escrow.deposit_funds(&id_cancel, &(50 * U));
-    s.escrow.cancel_contract(&id_cancel);
+    cancel_funded(&s, &id_cancel);
     assert_eq!(
         s.escrow.get_contract(&id_cancel).status,
         ContractStatus::Cancelled
@@ -714,7 +731,7 @@ fn cancel_unfunded_escrow_does_not_count_cancellation() {
         &vec![&s.env, 100 * U],
     );
     s.escrow.deposit_funds(&id2, &(100 * U));
-    s.escrow.cancel_contract(&id2);
+    cancel_funded(&s, &id2);
     assert_eq!(s.escrow.get_outcomes(&s.client).cancellations, 1);
 }
 
@@ -1433,7 +1450,7 @@ fn multi_feature_balance_conservation_property_test() {
     finish_conservation_call(&s, &token2, &mut escrows, 6, before, true, 0, SEED, 40);
 
     let before = s.escrow.get_contract(&escrows[8].id);
-    s.escrow.cancel_contract(&escrows[8].id);
+    cancel_funded(&s, &escrows[8].id);
     finish_conservation_call(&s, &token2, &mut escrows, 8, before, true, 0, SEED, 41);
     let before = s.escrow.get_contract(&escrows[11].id);
     s.escrow.resign(&escrows[11].id);
@@ -1833,7 +1850,7 @@ fn bonus_rejected_on_disputed_and_cancelled() {
         &vec![&s.env, 50 * U],
     );
     s.escrow.deposit_funds(&id2, &(50 * U));
-    s.escrow.cancel_contract(&id2);
+    cancel_funded(&s, &id2);
     assert!(s.escrow.try_pay_bonus(&id2, &(10 * U)).is_err());
 }
 
@@ -2615,7 +2632,7 @@ fn compact_cancelled_escrow() {
         &vec![&s.env, 100 * U],
     );
     s.escrow.deposit_funds(&id, &(100 * U));
-    s.escrow.cancel_contract(&id);
+    cancel_funded(&s, &id);
 
     // Should be able to compact a cancelled escrow
     s.escrow.compact_escrow(&id);
@@ -2817,7 +2834,7 @@ fn cannot_double_compact() {
         &vec![&s.env, 100 * U],
     );
     s.escrow.deposit_funds(&id, &(100 * U));
-    s.escrow.cancel_contract(&id);
+    cancel_funded(&s, &id);
 
     // First compaction succeeds
     s.escrow.compact_escrow(&id);
@@ -2843,7 +2860,7 @@ fn receipt_fields_match_escrow_before_compaction() {
     s.escrow.release_milestone(&id, &1);
 
     // Cancel to make it terminal
-    s.escrow.cancel_contract(&id);
+    cancel_funded(&s, &id);
 
     // Get the escrow after cancellation (it has the final state)
     let escrow = s.escrow.get_contract(&id);
@@ -2904,7 +2921,7 @@ fn get_contract_returns_escrow_compacted() {
         &vec![&s.env, 100 * U],
     );
     s.escrow.deposit_funds(&id, &(100 * U));
-    s.escrow.cancel_contract(&id);
+    cancel_funded(&s, &id);
     s.escrow.compact_escrow(&id);
 
     // get_contract should return EscrowCompacted error
@@ -2924,7 +2941,7 @@ fn compacted_escrow(s: &Setup) -> u64 {
         &vec![&s.env, 100 * U],
     );
     s.escrow.deposit_funds(&id, &(100 * U));
-    s.escrow.cancel_contract(&id);
+    cancel_funded(&s, &id);
     s.escrow.compact_escrow(&id);
     id
 }
@@ -3413,7 +3430,7 @@ fn summary_after_cancel_and_resolve() {
     );
     s.escrow.deposit_funds(&cancelled, &(200 * U));
     s.escrow.release_milestone(&cancelled, &0);
-    s.escrow.cancel_contract(&cancelled);
+    cancel_funded(&s, &cancelled);
     assert_eq!(
         s.escrow.get_escrow_summary(&cancelled),
         EscrowSummary {
@@ -3828,7 +3845,7 @@ fn test_rate_client_status_rejections() {
         &vec![&s.env, 50 * U],
     );
     s.escrow.deposit_funds(&id_cancelled, &(50 * U));
-    s.escrow.cancel_contract(&id_cancelled);
+    cancel_funded(&s, &id_cancelled);
     assert_eq!(
         s.escrow.get_contract(&id_cancelled).status,
         ContractStatus::Cancelled
@@ -4970,6 +4987,9 @@ fn sponsor_client_cancel_pro_rata() {
     let contract_before = token.balance(&contract_addr);
 
     // client cancels with no release: refund = 100 split pro-rata
+    escrow.request_cancel(&id);
+    env.ledger()
+        .with_mut(|li| li.timestamp += CANCEL_NOTICE_SECS);
     escrow.cancel_contract(&id);
 
     // sponsor gets 60 back, client gets 40 back (not all to client)
@@ -5021,6 +5041,9 @@ fn partial_release_cancel_pro_rata() {
     assert_eq!(token.balance(&freelancer), freelancer_before + 30 * U);
 
     // cancel: refund = 70, split pro-rata: sponsor 42, client 28
+    escrow.request_cancel(&id);
+    env.ledger()
+        .with_mut(|li| li.timestamp += CANCEL_NOTICE_SECS);
     escrow.cancel_contract(&id);
 
     assert_eq!(token.balance(&sponsor), sponsor_before + 42 * U);
@@ -5158,7 +5181,7 @@ fn pro_rata_rounding_remainder_goes_to_largest_funder() {
     let client_before = s.token.balance(&s.client);
     let sponsor_before = s.token.balance(&sponsor);
     // refund 2_000_001: sponsor floor 666_667, client floor 1_333_333, remainder 1 -> client
-    s.escrow.cancel_contract(&id);
+    cancel_funded(&s, &id);
     assert_eq!(s.token.balance(&sponsor), sponsor_before + 666_667);
     assert_eq!(s.token.balance(&s.client), client_before + 1_333_334);
     assert_eq!(s.token.balance(&s.escrow.address), 0);
@@ -5999,7 +6022,7 @@ fn cancel_after_partial_refunds_funded_minus_released() {
     s.escrow.release_partial(&id, &0, &(30 * U));
     assert_invariants(&s, &s.escrow.get_contract(&id));
 
-    s.escrow.cancel_contract(&id);
+    cancel_funded(&s, &id);
     assert_eq!(s.token.balance(&s.client), client_before + 70 * U);
     assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
     assert_invariants(&s, &s.escrow.get_contract(&id));
@@ -6750,7 +6773,7 @@ fn dispute_resolved_cancel_and_rep_events() {
         &vec![&s.env, 50 * U],
     );
     s.escrow.deposit_funds(&id2, &(50 * U));
-    s.escrow.cancel_contract(&id2);
+    cancel_funded(&s, &id2);
     let c: CancelEvent = last_escrow_event(&s, "cancel", id2).unwrap();
     assert_eq!(
         c,
@@ -7672,7 +7695,7 @@ fn new_contracts_use_versioned_key() {
     // Freeze and compaction work against the versioned key too
     s.escrow.freeze_escrow(&id, &symbol_short!("check"));
     s.escrow.unfreeze_escrow(&id);
-    s.escrow.cancel_contract(&id);
+    cancel_funded(&s, &id);
     s.escrow.compact_escrow(&id);
     assert!(!has_new_key(&s, id));
     assert!(s.escrow.get_receipt(&id).is_some());
@@ -7704,7 +7727,7 @@ fn cancel_after_submission_cannot_claw_back_submitted_work() {
         s.escrow.get_milestone_status(&id, &0),
         MilestoneStatus::Submitted
     );
-    s.escrow.cancel_contract(&id);
+    cancel_funded(&s, &id);
     // Only the pending milestone (200) is refunded; 100 stays for the freelancer.
     assert_eq!(s.token.balance(&s.client), 1_000 * U - 100 * U);
     assert_eq!(s.token.balance(&s.escrow.address), 100 * U);
@@ -7921,7 +7944,7 @@ fn client_release_accepts_submitted_and_claim_after_release_fails() {
 fn cancel_without_submissions_is_unchanged() {
     let s = setup();
     let id = funded_two_milestones(&s);
-    s.escrow.cancel_contract(&id);
+    cancel_funded(&s, &id);
     assert_eq!(s.token.balance(&s.client), 1_000 * U);
     let c = s.escrow.get_contract(&id);
     assert_eq!(c.funded_amount, c.released_amount);
@@ -8105,6 +8128,9 @@ fn noop_token_is_rejected_on_release() {
     let c = escrow.get_contract(&id);
     assert!(!c.milestones.get(0).unwrap().released);
     assert_eq!(c.released_amount, 0);
+    escrow.request_cancel(&id);
+    env.ledger()
+        .with_mut(|li| li.timestamp += CANCEL_NOTICE_SECS);
     assert_eq!(
         escrow.try_cancel_contract(&id),
         Err(Ok(EscrowError::TransferAmountMismatch))
@@ -8132,7 +8158,7 @@ fn well_behaved_token_moves_exact_amounts() {
     s.escrow.release_milestone(&id, &0);
     assert_eq!(s.token.balance(&s.escrow.address), 300 * U);
     assert_eq!(s.token.balance(&s.freelancer), 100 * U);
-    s.escrow.cancel_contract(&id);
+    cancel_funded(&s, &id);
     assert_eq!(s.token.balance(&s.escrow.address), 0);
     assert_eq!(s.token.balance(&s.client), 900 * U);
 }
@@ -8806,6 +8832,7 @@ fn emergency_withdraw_boundary_and_funded_refund() {
         s.env.storage().persistent().set(&DataKey::DisputeOpenedAt(id), &7u64);
         s.env.storage().persistent().set(&DataKey::Evidence(id), &evidence);
     });
+    s.escrow.request_cancel(&id);
     set_ts(&s.env, 10_000);
     s.escrow.set_paused(&s.admin, &true);
     assert_eq!(s.escrow.get_paused_at(), Some(10_000));
@@ -8830,6 +8857,7 @@ fn emergency_withdraw_boundary_and_funded_refund() {
         assert!(s.env.storage().persistent().has(&DataKey::Evidence(id)));
     });
     assert_eq!(s.escrow.get_evidence(&id), evidence);
+    assert_eq!(cancel_requested_at(&s, id), None);
     assert_eq!(
         s.escrow.try_emergency_withdraw(&id, &s.client),
         Err(Ok(EscrowError::InvalidStatus))
@@ -8869,6 +8897,135 @@ fn emergency_withdraw_disputed_split_rounding() {
         assert!(!s.env.storage().persistent().has(&DataKey::DisputeOpenedAt(id)));
         assert!(!s.env.storage().persistent().has(&DataKey::Evidence(id)));
     });
+}
+
+#[test]
+fn cancel_notice_requires_expiry_at_exact_boundary() {
+    let s = setup();
+    let id = funded_two_milestones(&s);
+    let requested_at = s.env.ledger().timestamp();
+
+    assert_eq!(
+        s.escrow.try_cancel_contract(&id),
+        Err(Ok(EscrowError::NotExpired))
+    );
+    s.escrow.request_cancel(&id);
+    at_time(&s.env, requested_at + CANCEL_NOTICE_SECS - 1);
+    assert_eq!(
+        s.escrow.try_cancel_contract(&id),
+        Err(Ok(EscrowError::NotExpired))
+    );
+
+    at_time(&s.env, requested_at + CANCEL_NOTICE_SECS);
+    s.escrow.cancel_contract(&id);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+    assert_eq!(cancel_requested_at(&s, id), None);
+}
+
+#[test]
+fn cancel_notice_allows_submitting_work_and_keeps_its_funds() {
+    let s = setup();
+    let id = funded_two_milestones(&s);
+    let requested_at = s.env.ledger().timestamp();
+    s.escrow.request_cancel(&id);
+
+    at_time(&s.env, requested_at + CANCEL_NOTICE_SECS / 2);
+    s.escrow.submit_milestone(&id, &0);
+    at_time(&s.env, requested_at + CANCEL_NOTICE_SECS);
+    s.escrow.cancel_contract(&id);
+
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Cancelled);
+    assert_eq!(c.funded_amount - c.released_amount, 100 * U);
+    assert_eq!(c.refunded_amount, 200 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 100 * U);
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &0),
+        MilestoneStatus::Submitted
+    );
+}
+
+#[test]
+fn cancel_notice_withdrawal_resets_clock_and_emits_versioned_events() {
+    let s = setup();
+    let id = funded_two_milestones(&s);
+    let first_request = s.env.ledger().timestamp();
+    s.escrow.request_cancel(&id);
+    assert_eq!(
+        last_escrow_event::<CancelRequestEvent>(&s, "can_req", id),
+        Some(CancelRequestEvent {
+            requested_at: first_request
+        })
+    );
+
+    at_time(&s.env, first_request + CANCEL_NOTICE_SECS - 1);
+    s.escrow.withdraw_cancel_request(&id);
+    assert_eq!(cancel_requested_at(&s, id), None);
+    assert_eq!(
+        last_escrow_event::<CancelRequestWithdrawnEvent>(&s, "can_wd", id),
+        Some(CancelRequestWithdrawnEvent {
+            requested_at: first_request
+        })
+    );
+
+    let second_request = s.env.ledger().timestamp();
+    s.escrow.request_cancel(&id);
+    assert_eq!(
+        s.escrow.try_cancel_contract(&id),
+        Err(Ok(EscrowError::NotExpired))
+    );
+    at_time(&s.env, second_request + CANCEL_NOTICE_SECS);
+    s.escrow.cancel_contract(&id);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
+}
+
+#[test]
+fn cancel_notice_is_cleared_by_disputes_and_settlements() {
+    let s = setup();
+    let disputed = funded_two_milestones(&s);
+    s.escrow.request_cancel(&disputed);
+    open_dispute_bonded(&s, &disputed, &s.client);
+    assert_eq!(cancel_requested_at(&s, disputed), None);
+
+    let settled = funded_two_milestones(&s);
+    s.escrow.request_cancel(&settled);
+    s.escrow.propose_settlement(&settled, &s.client, &(100 * U));
+    s.escrow
+        .accept_settlement(&settled, &s.freelancer, &(100 * U));
+    assert_eq!(cancel_requested_at(&s, settled), None);
+}
+
+#[test]
+fn cancel_notice_is_cleared_when_change_order_reopens_escrow() {
+    let s = setup();
+    let id = funded_two_milestones(&s);
+    s.escrow.request_cancel(&id);
+
+    s.escrow
+        .propose_change_order(&id, &vec![&s.env, 100 * U]);
+    s.escrow.accept_change_order(&id);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Created);
+    assert_eq!(cancel_requested_at(&s, id), None);
+
+    s.escrow.deposit_funds(&id, &(100 * U));
+    assert_eq!(
+        s.escrow.try_cancel_contract(&id),
+        Err(Ok(EscrowError::NotExpired))
+    );
+}
+
+#[test]
+fn cancel_notice_created_escrow_cancels_immediately() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+
+    s.escrow.cancel_contract(&id);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
 }
 
 #[test]
@@ -9707,6 +9864,7 @@ fn proposer_cannot_self_accept_settlement() {
         s.escrow.try_accept_settlement(&id, &s.client, &(100 * U)),
         Err(Ok(EscrowError::SettlementMismatch))
     );
+    cancel_funded(&s, &id);
     assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
 }
 
@@ -9807,6 +9965,7 @@ fn settlement_amount_out_of_bounds_rejected() {
         &s.client,
         &s.freelancer,
         &s.token.address,
+    cancel_funded(&s, &id2);
         &vec![&s.env, 200 * U],
     );
     s.escrow.deposit_funds(&id, &(200 * U));
@@ -10133,6 +10292,7 @@ fn invalid_pause_bits_rejected_and_only_pausers_set_flags() {
         s.escrow.try_set_pause_flags(&s.admin, &(PAUSE_ALL + 1)),
         Err(Ok(EscrowError::InvalidAmount))
     );
+    s.escrow.request_cancel(&id);
     let outsider = Address::generate(&s.env);
     assert_eq!(
         s.escrow.try_set_pause_flags(&outsider, &PAUSE_CREATE),
@@ -10167,6 +10327,7 @@ fn invalid_pause_bits_rejected_and_only_pausers_set_flags() {
     assert_eq!(s.escrow.get_pause_flags(), PAUSE_RELEASE);
 }
 
+        DataKey::CancelRequestedAt(id),
 #[test]
 fn legacy_paused_flag_means_pause_all() {
     let s = setup();
@@ -14817,6 +14978,7 @@ fn events_v2_settle_top_up_early_exit_publish_versioned_topics_and_payloads() {
 }
 
 
+    cancel_funded(&s, &id);
 // ── Amendment guard tests (issue #1937) ──────────────────────────────────────
 //
 // Five tests named `amendment_guard_*` covering rules not previously tested:
@@ -14850,6 +15012,7 @@ fn amendment_guard_below_partial_paid() {
     let s = setup();
     let id = make_funded(&s, &[4 * U, 4 * U]);
 
+    cancel_funded(&s, &id);
     // Partially disburse 2*U from milestone 0 (total 4*U).
     s.escrow.release_partial(&id, &0, &(2 * U));
     assert_amendment_invariants(&s, id);
@@ -15276,6 +15439,7 @@ fn arbiter_proposal_rejected_after_funding() {
 #[test]
 fn arbiter_accept_without_proposal_returns_error() {
     let s = setup();
+    cancel_funded(&s, &first);
     let id = s.escrow.create_contract(
         &s.client,
         &s.freelancer,
@@ -15462,6 +15626,12 @@ fn client_rating_void_non_admin_rejected() {
         &s.token.address,
         &vec![&s.env, 150 * U],
     );
+    cancel_funded(&s, &id);
+        DataKey::CancelRequestedAt(id),
+        s.env
+            .storage()
+            .persistent()
+            .set(&DataKey::CancelRequestedAt(id), &0u64);
     s.escrow.deposit_funds(&id, &(150 * U));
     s.escrow.release_milestone(&id, &0);
     s.escrow.rate_client(&id, &5);
