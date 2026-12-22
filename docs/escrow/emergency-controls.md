@@ -1,138 +1,51 @@
-# Emergency Controls — Escrow Contract
+# Emergency Controls - Escrow Contract
 
-## Overview
+## Pause flags
 
-The escrow contract supports admin-managed pause and emergency controls to block
-all state-changing operations during incidents while preserving read access.
-
-## Entrypoints
-
-| Function | Description | Auth |
-|---|---|---|
-| `initialize(admin)` | One-time setup; sets the admin address | `admin.require_auth()` |
-| `pause()` | Block all mutating operations | Admin |
-| `unpause()` | Resume operations (fails if emergency is active) | Admin |
-| `activate_emergency_pause()` | Set both `Paused` and `Emergency` flags | Admin |
-| `resolve_emergency()` | Clear both flags and resume operations | Admin |
-| `is_paused()` | Read-only flag query | None |
-| `is_emergency()` | Read-only flag query | None |
-
-## State Flags
-
-Two boolean flags are stored under `DataKey::Paused` and `DataKey::Emergency` in
-persistent storage.
-
-| Flag | Set by | Cleared by |
-|---|---|---|
-| `Paused` | `pause()`, `activate_emergency_pause()` | `unpause()`, `resolve_emergency()` |
-| `Emergency` | `activate_emergency_pause()` | `resolve_emergency()` |
-
-`unpause()` is blocked while `Emergency` is active — only `resolve_emergency()`
-can clear both flags together.
-
-## Blocked Operations
-
-The category pause flags are a bitmask configured with `set_pause_flags`.
-`PAUSE_ALL` enables every category. Each flag gates its own entrypoints:
+`set_pause_flags` configures six independent categories. `PAUSE_ALL` enables all
+six, and `set_paused(true)` is equivalent to setting `PAUSE_ALL`. The contract
+returns `Paused` when an entrypoint's category is enabled.
 
 | Flag | Gated entrypoints |
 |---|---|
-| `PAUSE_CREATE` | Contract creation entrypoints |
-| `PAUSE_DEPOSIT` | `deposit_funds` and other funding entrypoints |
-| `PAUSE_RELEASE` | `release_milestone`, `resolve_dispute`, `pay_bonus`, and `set_payout_address` |
-| `PAUSE_DISPUTE` | Dispute opening and dispute response entrypoints |
-| `PAUSE_CANCEL` | Cancellation and refund entrypoints |
-| `PAUSE_REPUTATION` | Reputation entrypoints |
+| `PAUSE_CREATE` | `create_contract`, `create_and_fund`, `create_contract_sequential`, `create_contract_with_review`, `create_stream`, `set_team_split`, `propose_change_order`, `accept_change_order`, `reject_change_order`, `set_milestone_due`, `set_terms`, `propose_amendment`, `accept_amendment` |
+| `PAUSE_DEPOSIT` | `create_and_fund`, `deposit_funds`, `deposit_from`, `withdraw_deposit` |
+| `PAUSE_RELEASE` | `set_payout_address`, `submit_milestone`, `claim_milestone`, `release_milestone`, `release_partial`, `release_milestones`, `pay_bonus`, `deliver`, `withdraw_vested` |
+| `PAUSE_DISPUTE` | `open_dispute`, `submit_evidence` |
+| `PAUSE_CANCEL` | `reclaim_overdue`, `expire_unfunded`, `propose_settlement`, `accept_settlement`, `resign`, `cancel_contract`, `stop_stream` |
+| `PAUSE_REPUTATION` | `issue_reputation`, `rate_client`, `void_rating` |
 
-`set_payout_address` is gated by `PAUSE_RELEASE` because it changes the
-destination of future releases. `PAUSE_CREATE` alone does not prevent changing
-that destination.
+`create_and_fund` is gated by both `PAUSE_CREATE` and `PAUSE_DEPOSIT`.
+`set_payout_address` follows `PAUSE_RELEASE` because it changes where future
+releases are paid.
 
-When `Paused` is `true` or `Emergency` is `true`, the following entrypoints panic
-with `ContractPaused` (or `EmergencyActive` when only the `Emergency` flag is
-set). The gate runs **before** any state read, TTL bump, or auth call so a
-paused contract does not consume an auth cycle:
+## Operations available while paused
 
-- `create_contract`
-- `deposit_funds`
-- `release_milestone`
-- `refund_unreleased_milestones`
-- `issue_reputation`
-- `cancel_contract`
+These recovery and settlement entrypoints deliberately remain available:
 
-The same gate is already wired into `finalize_contract` and the two migration
-endpoints (`propose_client_migration`, `accept_client_migration`), so the
-contract surface is consistently gated.
+- `resolve_dispute`, `vote_resolution`, and `resolve_expired_dispute`
+- `emergency_withdraw`
+- Admin rotation: `propose_admin`, `accept_admin`, and `cancel_admin_proposal`
+- `execute_upgrade`
 
-Read-only queries (`get_contract`, `get_reputation`, `get_pending_reputation_credits`,
-`get_admin`, `get_mainnet_readiness_info`, `is_paused`, `is_emergency`,
-`get_finalization_record`, `get_milestone_approvals`) are never blocked.
+`set_paused` and `set_pause_flags` also remain callable so an authorized pauser
+can change the pause state. Read-only entrypoints remain available.
 
-Approval bookkeeping (`approve_milestone_release`) is mutation-adjacent; once
-the broader approval-entry hardening issue lands, that entrypoint will be
-added to this matrix.
+## Emergency exit clock and payouts
 
-## Read-only queries
+`get_paused_at` returns the ledger timestamp when the current continuous pause
+began. A transition from unpaused to paused starts the clock; fully unpausing
+clears it, and pausing again starts a new clock. Changing the nonzero flag mask
+does not restart it. After `EMERGENCY_EXIT_DELAY_SECS` (30 days), either escrow
+party may call `emergency_withdraw`.
 
-The following queries are intentionally NOT gated and remain available even
-during a pause or emergency so that off-chain dashboards, indexers, and the
-admin can inspect state:
+Emergency withdrawal returns the held funds according to escrow status:
 
-| Function | Purpose |
-|---|---|
-| `get_contract(id)` | Read contract participants and metadata |
-| `get_milestones(id)` | Read milestone schedule |
-| `get_refundable_balance(id)` | Read refundable balance |
-| `get_milestone_approvals(id, idx)` | Read pending approvals (subject to TTL) |
-| `get_reputation(addr)` | Read reputation record |
-| `get_pending_reputation_credits(addr)` | Read pending credits |
-| `get_finalization_record(id)` | Read immutable close metadata |
-| `get_admin()` | Read the stored admin |
-| `get_mainnet_readiness_info()` | Read readiness checklist |
-| `is_paused()` / `is_emergency()` | Read pause/emergency flags |
-
-## Events
-
-| Event topic | Payload | Emitted by |
+| Status | Client/funders receive | Freelancer receives |
 |---|---|---|
-| `("paused", timestamp)` | `(admin,)` | `pause()` |
-| `("unpaused", timestamp)` | `(admin,)` | `unpause()` |
-| `("emergency", "activated")` | `(admin, timestamp)` | `activate_emergency_pause()` |
-| `("emergency", "resolved")` | `(admin, timestamp)` | `resolve_emergency()` |
+| `Created` | All held funds | None |
+| `Funded` | Funds not backing submitted milestones | Funds backing submitted milestones |
+| `Disputed` | Half of held funds, including any rounding remainder | Half of held funds |
 
-## Mainnet Readiness
-
-`emergency_controls_enabled` in `MainnetReadinessInfo` is set to `true` after
-the first call to `activate_emergency_pause()` or `resolve_emergency()`. This
-confirms the emergency path has been exercised end-to-end before production use.
-
-## Security Properties
-
-- Only the stored admin address can toggle pause/emergency state.
-- `initialize` can only be called once; a second call panics with `AlreadyInitialized`.
-- `unpause` while emergency is active panics with `EmergencyActive` — emergency
-  can only be cleared via `resolve_emergency`.
-- All flag checks use `unwrap_or(false)` so an uninitialized contract defaults
-  to unpaused (safe for fresh deployments before `initialize` is called).
-- Every Blocked Operation runs `Self::require_not_paused(&env)` at the **very
-  top** of its entrypoint — BEFORE auth, state load, TTL bumps, validation,
-  mutation, and event publish. This guarantees:
-  - A paused contract never burns an auth cycle.
-  - Degenerate inputs cannot be used to drift past the gate inside a paused state.
-  - Read-only queries are untouched.
-
-## Tests
-
-The pause/emergency gate is covered exhaustively in
-`contracts/escrow/src/test/pause_controls.rs`. For every Blocked Operation the
-suite verifies all four states:
-
-1. **Ungated happy path** (e.g. `unpause_restores_*` / `resolve_emergency_restores_*`).
-2. **Paused-only** (e.g. `pause_blocks_*`) — expect `ContractPaused`.
-3. **Emergency-only** (e.g. `emergency_blocks_*`) — expect `EmergencyActive`.
-4. **Auth-cycle safety** (`pause_gate_runs_before_auth_on_*`) — calling with
-   the wrong caller surfaces `ContractPaused` and not `UnauthorizedRole`,
-   proving the gate fires before `require_auth`.
-
-Read-only queries are explicitly verified to remain reachable during both
-`Paused` and `Emergency` states.
+In a `Disputed` escrow, the dispute bond is returned to its opener. The escrow
+closes as `Cancelled`.
