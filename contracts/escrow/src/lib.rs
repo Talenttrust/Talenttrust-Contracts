@@ -4985,6 +4985,12 @@ impl Escrow {
         c.status = ContractStatus::Resolved;
         record_closed_at(&env, &c);
         sub_liability(&env, &c.token, held)?;
+        // The dispute is over: clear dispute state.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::DisputeOpenedAt(id));
+        env.storage().persistent().remove(&DataKey::Evidence(id));
+        env.storage().persistent().remove(&DataKey::Votes(id));
         let bond_key = DataKey::DisputeBond(id);
         if let Some((opener, bond)) = env
             .storage()
