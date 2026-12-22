@@ -3801,6 +3801,9 @@ impl Escrow {
         require_not_paused(&env, PAUSE_RELEASE)?;
         let c = load(&env, id)?;
         require_not_frozen(&env, id)?;
+        if is_stream(&env, id) {
+            return Err(EscrowError::InvalidStatus);
+        }
         c.freelancer.require_auth();
         if !matches!(
             c.status,
@@ -3812,7 +3815,7 @@ impl Escrow {
             .milestones
             .get(index)
             .ok_or(EscrowError::MilestoneNotFound)?;
-        if m.released {
+        if m.released || is_reclaimed(&env, id, index) {
             return Err(EscrowError::MilestoneAlreadyReleased);
         }
         let key = DataKey::Delivery(id, index);
