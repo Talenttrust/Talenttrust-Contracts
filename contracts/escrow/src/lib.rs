@@ -42,7 +42,7 @@ pub const BPS_DENOMINATOR: i128 = 10_000;
 /// 48-hour time-lock delay before a scheduled WASM upgrade can be executed.
 pub const UPGRADE_DELAY_SECS: u64 = 172_800;
 /// 48-hour time-lock delay before a scheduled governance parameter change
-/// (e.g. protocol fee increase) can be executed.
+/// (e.g. protocol fee increase or arbiter panel replacement) can be executed.
 pub const PARAM_DELAY_SECS: u64 = 172_800;
 /// Pause categories (bitmask) for `set_pause_flags`.
 pub const PAUSE_CREATE: u32 = 1;
@@ -335,6 +335,16 @@ pub struct PendingFeeChange {
     pub fee_bps: u32,
     pub treasury: Address,
     /// The earliest ledger timestamp at which `execute_fee_change` may succeed.
+    pub eta: u64,
+}
+
+/// An in-flight arbiter panel change scheduled by the admin.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingPanelChange {
+    pub members: Vec<Address>,
+    pub threshold: u32,
+    /// The earliest ledger timestamp at which `execute_panel_change` may succeed.
     pub eta: u64,
 }
 
@@ -648,6 +658,7 @@ enum DataKey {
     MaxOpenEscrows,
     /// Dispute evidence `(submitter, hash, submitted_at)` in submission order.
     Evidence(u64),
+    PendingPanel,
 }
 
 #[contract]
@@ -666,6 +677,20 @@ fn require_admin(env: &Env) -> Result<Address, EscrowError> {
     // Every admin entry point keeps the instance (Admin, NextId, flags) alive.
     bump_instance(env);
     Ok(a)
+}
+
+fn validate_panel(members: &Vec<Address>, threshold: u32) -> Result<(), EscrowError> {
+    let len = members.len();
+    if threshold == 0 || threshold > len || len > PANEL_MAX_MEMBERS {
+        return Err(EscrowError::InvalidPanel);
+    }
+    for i in 0..len {
+        let member = members.get(i).unwrap();
+        if members.slice(i + 1..).iter().any(|other| other == member) {
+            return Err(EscrowError::InvalidPanel);
+        }
+    }
+    Ok(())
 }
 
 fn holds_role(env: &Env, role: Role, account: &Address) -> bool {
@@ -3426,22 +3451,15 @@ impl Escrow {
         settle(&env, c, freelancer_bps, Some(bond_to_opener), true)
     }
 
-    /// Admin replaces the arbiter panel. `threshold` members must agree on the
-    /// same split before a dispute settles. 1 <= threshold <= len <= 7, no
-    /// duplicate members. Changing the panel mid-dispute is allowed; only
-    /// votes from the new members count toward the threshold from then on.
+    /// Admin bootstraps the arbiter panel when none exists. Replacing an
+    /// existing panel requires `schedule_panel_change` and its timelock.
     pub fn set_panel(env: Env, members: Vec<Address>, threshold: u32) -> Result<(), EscrowError> {
         require_admin(&env)?;
+        if env.storage().instance().has(&DataKey::Panel) {
+            return Err(EscrowError::UpgradeNotReady);
+        }
+        validate_panel(&members, threshold)?;
         let len = members.len();
-        if threshold == 0 || threshold > len || len > PANEL_MAX_MEMBERS {
-            return Err(EscrowError::InvalidPanel);
-        }
-        for i in 0..len {
-            let m = members.get(i).unwrap();
-            if members.slice(i + 1..).iter().any(|x| x == m) {
-                return Err(EscrowError::InvalidPanel);
-            }
-        }
         env.storage()
             .instance()
             .set(&DataKey::Panel, &Panel { members, threshold });
@@ -3449,6 +3467,92 @@ impl Escrow {
         env.events()
             .publish((symbol_short!("panel"),), (len, threshold));
         Ok(())
+    }
+
+    /// Admin schedules a panel change. The new panel only takes effect after
+    /// `PARAM_DELAY_SECS` (48 h) have elapsed. Scheduling again resets the timer.
+    ///
+    /// Event: `("panel_sched",) -> (members, threshold, eta)`
+    pub fn schedule_panel_change(
+        env: Env,
+        members: Vec<Address>,
+        threshold: u32,
+    ) -> Result<(), EscrowError> {
+        require_admin(&env)?;
+        validate_panel(&members, threshold)?;
+        let eta = env
+            .ledger()
+            .timestamp()
+            .checked_add(PARAM_DELAY_SECS)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        let pending = PendingPanelChange {
+            members,
+            threshold,
+            eta,
+        };
+        env.storage().instance().set(&DataKey::PendingPanel, &pending);
+        bump_instance(&env);
+        env.events().publish(
+            (Symbol::new(&env, "panel_sched"),),
+            (pending.members, pending.threshold, eta),
+        );
+        Ok(())
+    }
+
+    /// Admin cancels a scheduled panel change.
+    ///
+    /// Fails with `NoPendingUpgrade` if no change is pending.
+    /// Event: `("panel_cncl",) -> (members, threshold)`
+    pub fn cancel_panel_change(env: Env) -> Result<(), EscrowError> {
+        require_admin(&env)?;
+        let pending: PendingPanelChange = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingPanel)
+            .ok_or(EscrowError::NoPendingUpgrade)?;
+        env.storage().instance().remove(&DataKey::PendingPanel);
+        bump_instance(&env);
+        env.events().publish(
+            (Symbol::new(&env, "panel_cncl"),),
+            (pending.members, pending.threshold),
+        );
+        Ok(())
+    }
+
+    /// Admin executes a scheduled panel change after `PARAM_DELAY_SECS`.
+    ///
+    /// Fails with `NoPendingUpgrade` if no change is pending, or
+    /// `UpgradeNotReady` if the delay has not elapsed.
+    /// Event: `("panel_exec",) -> (members, threshold)`
+    pub fn execute_panel_change(env: Env) -> Result<(), EscrowError> {
+        require_admin(&env)?;
+        let pending: PendingPanelChange = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingPanel)
+            .ok_or(EscrowError::NoPendingUpgrade)?;
+        if env.ledger().timestamp() < pending.eta {
+            return Err(EscrowError::UpgradeNotReady);
+        }
+        env.storage().instance().remove(&DataKey::PendingPanel);
+        env.storage().instance().set(
+            &DataKey::Panel,
+            &Panel {
+                members: pending.members.clone(),
+                threshold: pending.threshold,
+            },
+        );
+        bump_instance(&env);
+        env.events().publish(
+            (Symbol::new(&env, "panel_exec"),),
+            (pending.members, pending.threshold),
+        );
+        Ok(())
+    }
+
+    /// Returns the currently scheduled panel change, or `None` if none is pending.
+    pub fn get_pending_panel_change(env: Env) -> Option<PendingPanelChange> {
+        env.storage().instance().get(&DataKey::PendingPanel)
     }
 
     /// A current panel member votes on a disputed escrow's split: `freelancer_bps`
