@@ -7,6 +7,7 @@ use soroban_sdk::{
     token::TokenClient,
     vec, IntoVal, TryFromVal, TryIntoVal,
 };
+use std::ops::Deref;
 
 /// One token amount unit in tests: the minimum milestone amount, so every
 /// milestone used below is >= `MIN_MILESTONE_AMOUNT`.
@@ -15,10 +16,32 @@ const U: i128 = MIN_MILESTONE_AMOUNT;
 struct Setup<'a> {
     env: Env,
     admin: Address,
-    escrow: EscrowClient<'a>,
+    escrow: TestEscrowClient<'a>,
     token: TokenClient<'a>,
     client: Address,
     freelancer: Address,
+}
+
+struct TestEscrowClient<'a>(EscrowClient<'a>);
+
+impl<'a> Deref for TestEscrowClient<'a> {
+    type Target = EscrowClient<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl TestEscrowClient<'_> {
+    fn deposit_funds(&self, id: &u64, amount: &i128) {
+        self.0.accept_escrow(id);
+        self.0.deposit_funds(id, amount);
+    }
+
+    fn deposit_from(&self, id: &u64, funder: &Address, amount: &i128) {
+        self.0.accept_escrow(id);
+        self.0.deposit_from(id, funder, amount);
+    }
 }
 
 fn setup<'a>() -> Setup<'a> {
@@ -30,7 +53,7 @@ fn setup<'a>() -> Setup<'a> {
     let sac = env.register_stellar_asset_contract_v2(admin.clone());
     StellarAssetClient::new(&env, &sac.address()).mint(&client, &(1_000 * U));
     let id = env.register(Escrow, ());
-    let escrow = EscrowClient::new(&env, &id);
+    let escrow = TestEscrowClient(EscrowClient::new(&env, &id));
     escrow.initialize(&admin);
     let token = TokenClient::new(&env, &sac.address());
     Setup {
@@ -5431,7 +5454,7 @@ fn create_and_fund_validation_matches_create_contract() {
 }
 
 #[test]
-fn create_and_fund_emits_created_then_deposit() {
+fn create_and_fund_emits_created_accepted_then_deposit() {
     let s = setup();
     let id = s.escrow.create_and_fund(
         &s.client,
@@ -5442,8 +5465,9 @@ fn create_and_fund_emits_created_then_deposit() {
     // Structured since #1712: topics (1, symbol, id) with typed payloads.
     let names = escrow_event_names(&s);
     let n = names.len();
-    assert!(n >= 2);
-    assert_eq!(names[n - 2], symbol_short!("created"));
+    assert!(n >= 3);
+    assert_eq!(names[n - 3], symbol_short!("created"));
+    assert_eq!(names[n - 2], symbol_short!("accepted"));
     assert_eq!(names[n - 1], symbol_short!("deposit"));
     let created: CreatedEvent = last_escrow_event(&s, "created", id).unwrap();
     assert_eq!(
@@ -5452,6 +5476,171 @@ fn create_and_fund_emits_created_then_deposit() {
     );
     let deposit: DepositEvent = last_escrow_event(&s, "deposit", id).unwrap();
     assert_eq!((deposit.from, deposit.amount), (s.client.clone(), 150 * U));
+    assert_eq!(last_escrow_event::<bool>(&s, "accepted", id), Some(true));
+    assert!(s.escrow.is_accepted(&id));
+}
+
+#[test]
+fn acceptance_gate_blocks_deposits_until_freelancer_accepts() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    let sponsor = Address::generate(&s.env);
+    assert!(!s.escrow.is_accepted(&id));
+    assert_eq!(
+        s.escrow.try_deposit_funds(&id, &(100 * U)),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_deposit_from(&id, &sponsor, &(100 * U)),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    s.escrow.accept_escrow(&id);
+    assert!(s.escrow.is_accepted(&id));
+    assert_eq!(last_escrow_event::<bool>(&s, "accepted", id), Some(true));
+    let accepted_events = count_escrow_events(&s, "accepted");
+    s.escrow.accept_escrow(&id);
+    assert_eq!(count_escrow_events(&s, "accepted"), accepted_events);
+    s.escrow.try_deposit_funds(&id, &(100 * U)).unwrap();
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+}
+
+#[test]
+fn acceptance_requires_the_named_freelancer_auth() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    let impostor = Address::generate(&s.env);
+    s.env.set_auths(&[]);
+    s.escrow.mock_auths(&[MockAuth {
+        address: &impostor,
+        invoke: &MockAuthInvoke {
+            contract: &s.escrow.address,
+            fn_name: "accept_escrow",
+            args: (id,).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(s.escrow.try_accept_escrow(&id).is_err());
+    assert!(!s.escrow.is_accepted(&id));
+}
+
+#[test]
+fn acceptance_create_and_fund_requires_freelancer_auth() {
+    let s = setup();
+    let amounts = vec![&s.env, 100 * U];
+    s.env.set_auths(&[]);
+    s.escrow.mock_auths(&[MockAuth {
+        address: &s.client,
+        invoke: &MockAuthInvoke {
+            contract: &s.escrow.address,
+            fn_name: "create_and_fund",
+            args: (
+                s.client.clone(),
+                s.freelancer.clone(),
+                s.token.address.clone(),
+                amounts.clone(),
+            )
+                .into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(s
+        .escrow
+        .try_create_and_fund(&s.client, &s.freelancer, &s.token.address, &amounts)
+        .is_err());
+    assert_eq!(s.escrow.contract_count(), 0);
+    s.env.mock_all_auths();
+    let id = s.escrow.create_and_fund(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &amounts,
+    );
+    assert!(s.escrow.is_accepted(&id));
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+}
+
+#[test]
+fn acceptance_stream_and_sequential_escrows_require_acceptance() {
+    let s = setup();
+    let stream = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &1_000,
+        &5_000,
+    );
+    let sequential = s.escrow.create_contract_sequential(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    for id in [stream, sequential].iter() {
+        assert!(!s.escrow.is_accepted(id));
+        assert_eq!(
+            s.escrow.try_deposit_funds(id, &(100 * U)),
+            Err(Ok(EscrowError::InvalidStatus))
+        );
+        s.escrow.accept_escrow(id);
+        s.escrow.try_deposit_funds(id, &(100 * U)).unwrap();
+        assert_eq!(s.escrow.get_contract(id).status, ContractStatus::Funded);
+    }
+}
+
+#[test]
+fn acceptance_legacy_escrow_without_marker_can_still_be_funded() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.env.as_contract(&s.escrow.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .remove(&DataKey::AcceptanceRequired(id));
+    });
+    s.escrow.try_deposit_funds(&id, &(100 * U)).unwrap();
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+    assert!(!s.escrow.is_accepted(&id));
+}
+
+#[test]
+fn acceptance_keys_extend_and_are_removed_on_compaction() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.accept_escrow(&id);
+    s.escrow.extend_escrow_ttl(&id);
+    assert!(persistent_ttl(&s, &DataKey::AcceptanceRequired(id)) > 0);
+    assert!(persistent_ttl(&s, &DataKey::Accepted(id)) > 0);
+    s.escrow.cancel_contract(&id);
+    s.escrow.compact_escrow(&id);
+    s.env.as_contract(&s.escrow.address, || {
+        assert!(!s
+            .env
+            .storage()
+            .persistent()
+            .has(&DataKey::AcceptanceRequired(id)));
+        assert!(!s.env.storage().persistent().has(&DataKey::Accepted(id)));
+    });
 }
 
 #[test]

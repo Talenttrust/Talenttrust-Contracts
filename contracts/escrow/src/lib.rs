@@ -626,6 +626,10 @@ enum DataKey {
     Stream(u64),
     Amendment(u64),
     AmendNonce(u64),
+    /// Marks escrows created by this version as requiring freelancer acceptance.
+    AcceptanceRequired(u64),
+    /// Whether the freelancer accepted the escrow terms.
+    Accepted(u64),
     PendingFeeChange,
     /// Ledger timestamp at which the current dispute was opened.
     DisputeOpenedAt(u64),
@@ -1131,9 +1135,9 @@ fn escrow_fee(env: &Env, id: u64) -> u32 {
         .unwrap_or(0)
 }
 
-/// Shared builder for `create_contract`, `create_contract_sequential` and
-/// `create_and_fund`. With `fund_now` the full total is transferred from the
-/// client and the escrow is written once, already `Funded`.
+/// Shared builder for escrow creation paths. All new escrows require freelancer
+/// acceptance before deposits; with `fund_now`, both parties authorize and the
+/// escrow is written once, already `Funded` and accepted.
 fn build_escrow(
     env: Env,
     client: Address,
@@ -1210,6 +1214,25 @@ fn build_escrow(
     env.storage()
         .persistent()
         .extend_ttl(&fund_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+    let acceptance_required_key = DataKey::AcceptanceRequired(id);
+    env.storage()
+        .persistent()
+        .set(&acceptance_required_key, &true);
+    env.storage().persistent().extend_ttl(
+        &acceptance_required_key,
+        PERSISTENT_TTL_THRESHOLD,
+        PERSISTENT_TTL_EXTEND,
+    );
+    if fund_now {
+        freelancer.require_auth();
+        let accepted_key = DataKey::Accepted(id);
+        env.storage().persistent().set(&accepted_key, &true);
+        env.storage().persistent().extend_ttl(
+            &accepted_key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND,
+        );
+    }
     // Snapshot the protocol fee so later fee changes never apply to this escrow.
     let fee_bps: u32 = env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0);
     if fee_bps > 0 {
@@ -1264,6 +1287,7 @@ fn build_escrow(
     append_party_index(&env, &c.freelancer, id, false)?;
     events::created(&env, &c);
     if fund_now {
+        events::accepted(&env, id);
         events::deposit(&env, &c, &client, total);
     }
     Ok(id)
@@ -1767,6 +1791,19 @@ fn apply_deposit(
 ) -> Result<(), EscrowError> {
     funder.require_auth();
     if c.status != ContractStatus::Created {
+        return Err(EscrowError::InvalidStatus);
+    }
+    if env
+        .storage()
+        .persistent()
+        .get::<_, bool>(&DataKey::AcceptanceRequired(c.id))
+        .unwrap_or(false)
+        && !env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::Accepted(c.id))
+            .unwrap_or(false)
+    {
         return Err(EscrowError::InvalidStatus);
     }
     // Escrows created before funding deadlines existed have no `FundBy` entry.
@@ -2565,9 +2602,9 @@ impl Escrow {
         )
     }
 
-    /// Validates, creates and fully funds an escrow in one call (one client
-    /// signature, one escrow write). Same validation as `create_contract`;
-    /// emits `created` then `deposit` with the same payloads as the two-step flow.
+    /// Validates, creates and fully funds an escrow in one call (client and
+    /// freelancer signatures, one escrow write). Same validation as
+    /// `create_contract`; emits `created`, `accepted`, then `deposit`.
     pub fn create_and_fund(
         env: Env,
         client: Address,
@@ -2576,6 +2613,42 @@ impl Escrow {
         milestone_amounts: Vec<i128>,
     ) -> Result<u64, EscrowError> {
         build_escrow(env, client, freelancer, token, milestone_amounts, true, DEFAULT_REVIEW_WINDOW_SECS)
+    }
+
+    /// Freelancer accepts an escrow while it is still `Created`.
+    /// Repeated acceptance is an idempotent no-op. Emits `(1, "accepted", id)`
+    /// only when acceptance is first recorded.
+    pub fn accept_escrow(env: Env, id: u64) -> Result<(), EscrowError> {
+        let c = load(&env, id)?;
+        c.freelancer.require_auth();
+        if c.status != ContractStatus::Created {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let accepted_key = DataKey::Accepted(id);
+        if env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&accepted_key)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        env.storage().persistent().set(&accepted_key, &true);
+        env.storage().persistent().extend_ttl(
+            &accepted_key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND,
+        );
+        events::accepted(&env, id);
+        Ok(())
+    }
+
+    /// Whether the freelancer has accepted this escrow.
+    pub fn is_accepted(env: Env, id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Accepted(id))
+            .unwrap_or(false)
     }
 
     /// Creates an escrow whose milestones must be released strictly in order
@@ -4418,6 +4491,8 @@ impl Escrow {
             DataKey::Stream(id),
             DataKey::Amendment(id),
             DataKey::AmendNonce(id),
+            DataKey::AcceptanceRequired(id),
+            DataKey::Accepted(id),
         ];
         for key in keys.iter() {
             extend_if_present(&env, key);
@@ -4887,6 +4962,8 @@ impl Escrow {
             DataKey::Stream(id),
             DataKey::Amendment(id),
             DataKey::AmendNonce(id),
+            DataKey::AcceptanceRequired(id),
+            DataKey::Accepted(id),
             DataKey::MilestoneDue(id),
             DataKey::DisputeOpenedAt(id),
             DataKey::Evidence(id),
@@ -5231,6 +5308,11 @@ mod events {
                 milestone_count: c.milestones.len(),
             },
         );
+    }
+
+    /// Emits `(EVENT_SCHEMA_V, "accepted", id)` when the freelancer accepts.
+    pub fn accepted(env: &Env, id: u64) {
+        env.events().publish(escrow_topic(symbol_short!("accepted"), id), true);
     }
 
     /// Emits `(EVENT_SCHEMA_V, "deposit", c.id)` with a [`DepositEvent`] payload.
