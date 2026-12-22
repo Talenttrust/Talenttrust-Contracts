@@ -6500,13 +6500,20 @@ fn upgrade_schedule_boundary_and_execute() {
     s.escrow.schedule_upgrade(&hash);
     let (topics, data) = last_global_event(&s);
     assert_eq!(
-        Symbol::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &topics.get(1).unwrap()).unwrap(),
         symbol_short!("upg_sched")
     );
     let eta = 1_000 + UPGRADE_DELAY_SECS;
     assert_eq!(
-        <(BytesN<32>, u64)>::try_from_val(&s.env, &data).unwrap(),
-        (hash.clone(), eta)
+        UpgradeScheduledEvent::try_from_val(&s.env, &data).unwrap(),
+        UpgradeScheduledEvent {
+            wasm_hash: hash.clone(),
+            eta,
+        }
     );
     assert_eq!(
         s.escrow.get_pending_upgrade(),
@@ -6526,12 +6533,19 @@ fn upgrade_schedule_boundary_and_execute() {
     s.escrow.execute_upgrade();
     let (topics, data) = last_global_event(&s);
     assert_eq!(
-        Symbol::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &topics.get(1).unwrap()).unwrap(),
         symbol_short!("upgraded")
     );
     assert_eq!(
-        <(BytesN<32>, u32)>::try_from_val(&s.env, &data).unwrap(),
-        (hash, 2)
+        UpgradedEvent::try_from_val(&s.env, &data).unwrap(),
+        UpgradedEvent {
+            wasm_hash: hash,
+            new_version: 2,
+        }
     );
 
     // The instance now runs the new code; storage is untouched and readable.
@@ -6587,10 +6601,17 @@ fn cancel_upgrade_then_execute_fails() {
     s.escrow.cancel_upgrade();
     let (topics, data) = last_global_event(&s);
     assert_eq!(
-        Symbol::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &topics.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &topics.get(1).unwrap()).unwrap(),
         symbol_short!("upg_cncl")
     );
-    assert_eq!(BytesN::<32>::try_from_val(&s.env, &data).unwrap(), hash);
+    assert_eq!(
+        UpgradeCancelledEvent::try_from_val(&s.env, &data).unwrap(),
+        UpgradeCancelledEvent { wasm_hash: hash }
+    );
     assert_eq!(s.escrow.get_pending_upgrade(), None);
     set_time(&s.env, UPGRADE_DELAY_SECS * 2);
     assert_eq!(
@@ -7360,25 +7381,40 @@ fn admin_transfer_events_have_topic_and_payload() {
     escrow.propose_admin(&new_admin);
     let prop = env.events().all().last().unwrap();
     assert_eq!(prop.0, escrow.address);
-    let prop_topics: Vec<soroban_sdk::Val> = (symbol_short!("adm_prop"),).into_val(&env);
+    let prop_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("adm_prop")).into_val(&env);
     assert_eq!(prop.1, prop_topics);
-    let prop_data: (Address, Address) = FromVal::from_val(&env, &prop.2);
-    assert_eq!(prop_data, (old_admin.clone(), new_admin.clone()));
+    let prop_data: AdminProposedEvent = FromVal::from_val(&env, &prop.2);
+    assert_eq!(
+        prop_data,
+        AdminProposedEvent {
+            current: old_admin.clone(),
+            new_admin: new_admin.clone(),
+        }
+    );
 
     escrow.accept_admin();
     let acc = env.events().all().last().unwrap();
-    let acc_topics: Vec<soroban_sdk::Val> = (symbol_short!("adm_acc"),).into_val(&env);
+    let acc_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("adm_acc")).into_val(&env);
     assert_eq!(acc.1, acc_topics);
-    let acc_data: (Address, Address) = FromVal::from_val(&env, &acc.2);
-    assert_eq!(acc_data, (old_admin.clone(), new_admin.clone()));
+    let acc_data: AdminAcceptedEvent = FromVal::from_val(&env, &acc.2);
+    assert_eq!(
+        acc_data,
+        AdminAcceptedEvent {
+            old_admin: old_admin.clone(),
+            new_admin: new_admin.clone(),
+        }
+    );
 
     escrow.propose_admin(&old_admin);
     escrow.cancel_admin_proposal();
     let cncl = env.events().all().last().unwrap();
-    let cncl_topics: Vec<soroban_sdk::Val> = (symbol_short!("adm_cncl"),).into_val(&env);
+    let cncl_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("adm_cncl")).into_val(&env);
     assert_eq!(cncl.1, cncl_topics);
-    let cncl_data: Address = FromVal::from_val(&env, &cncl.2);
-    assert_eq!(cncl_data, old_admin);
+    let cncl_data: AdminCancelledEvent = FromVal::from_val(&env, &cncl.2);
+    assert_eq!(cncl_data, AdminCancelledEvent { pending: old_admin });
 }
 
 // ---------------------------------------------------------------------------
@@ -7786,6 +7822,89 @@ fn emergency_withdraw_pays_submitted_work_and_keeps_balances_consistent() {
     s.escrow.emergency_withdraw(&b, &s.client);
     assert_eq!(s.token.balance(&s.escrow.address), 0);
     assert_eq!(s.token.balance(&s.client), 1_000 * U - 100 * U);
+}
+
+#[test]
+fn emergency_withdraw_cancelled_pays_committed_and_preserves_open_count() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U],
+    );
+    s.escrow.deposit_funds(&id, &(300 * U));
+    s.escrow.submit_milestone(&id, &0);
+
+    // Keep a second open escrow for the same client to verify OpenCount is not decremented twice.
+    let other = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 50 * U],
+    );
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 2);
+
+    // Client cancels: 200 * U refunded, 100 * U stays committed for submitted milestone 0.
+    s.escrow.cancel_contract(&id);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 100 * U);
+
+    // Prolonged pause (30 days / EMERGENCY_EXIT_DELAY_SECS) blocks claim_milestone.
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, EMERGENCY_EXIT_DELAY_SECS);
+
+    // Freelancer recovers the committed funds via emergency_withdraw.
+    s.escrow.emergency_withdraw(&id, &s.freelancer);
+
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 1);
+    assert_eq!(s.escrow.get_contract(&other).status, ContractStatus::Created);
+
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Cancelled);
+    assert_eq!(c.released_amount, 100 * U);
+    assert_eq!(c.funded_amount, 100 * U);
+    assert_eq!(c.refunded_amount, 200 * U);
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &0),
+        MilestoneStatus::Released
+    );
+    assert_eq!(s.escrow.get_submitted_at(&id, &0), None);
+
+    // A second emergency exit now that nothing is held must fail.
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.freelancer),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
+fn emergency_withdraw_cancelled_nothing_held_rejected() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.cancel_contract(&id);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+
+    s.escrow.set_paused(&s.admin, &true);
+    set_ts(&s.env, EMERGENCY_EXIT_DELAY_SECS);
+
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.freelancer),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -8440,10 +8559,19 @@ fn invalid_pause_bits_rejected_and_only_pausers_set_flags() {
         .last()
         .unwrap();
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("pause")
     );
-    assert_eq!(u32::try_from_val(&s.env, &ev.2).unwrap(), PAUSE_RELEASE);
+    assert_eq!(
+        PauseFlagsEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        PauseFlagsEvent {
+            flags: PAUSE_RELEASE,
+        }
+    );
     assert_eq!(s.escrow.get_pause_flags(), PAUSE_RELEASE);
 }
 
@@ -8604,12 +8732,19 @@ fn set_fee_cap_and_admin_only() {
         .last()
         .unwrap();
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("fee_set")
     );
     assert_eq!(
-        <(u32, Address)>::try_from_val(&s.env, &ev.2).unwrap(),
-        (100, treasury)
+        FeeSetEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        FeeSetEvent {
+            fee_bps: 100,
+            treasury,
+        }
     );
 }
 
@@ -8633,12 +8768,20 @@ fn fee_change_timelock_schedule_early_execute_and_execute() {
         .last()
         .unwrap();
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("fee_sched")
     );
     assert_eq!(
-        <(u32, Address, u64)>::try_from_val(&s.env, &ev.2).unwrap(),
-        (300, treasury.clone(), expected_eta)
+        FeeScheduledEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        FeeScheduledEvent {
+            fee_bps: 300,
+            treasury: treasury.clone(),
+            eta: expected_eta,
+        }
     );
     assert_eq!(
         s.escrow.get_pending_fee_change(),
@@ -8669,12 +8812,19 @@ fn fee_change_timelock_schedule_early_execute_and_execute() {
         .last()
         .unwrap();
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("fee_exec")
     );
     assert_eq!(
-        <(u32, Address)>::try_from_val(&s.env, &ev.2).unwrap(),
-        (300, treasury.clone())
+        FeeExecutedEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        FeeExecutedEvent {
+            fee_bps: 300,
+            treasury: treasury.clone(),
+        }
     );
     assert_eq!(s.escrow.get_pending_fee_change(), None);
     assert_eq!(s.escrow.get_fee_config(), (300, Some(treasury)));
@@ -8709,12 +8859,19 @@ fn fee_change_cancel_clears_pending_and_emits_event() {
         .last()
         .unwrap();
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("fee_cncl")
     );
     assert_eq!(
-        <(u32, Address)>::try_from_val(&s.env, &ev.2).unwrap(),
-        (400, treasury)
+        FeeCancelledEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        FeeCancelledEvent {
+            fee_bps: 400,
+            treasury,
+        }
     );
     assert_eq!(s.escrow.get_pending_fee_change(), None);
 
@@ -9956,21 +10113,36 @@ fn allowlist_events_and_self_token_rejected() {
     let ev = s.env.events().all().last().unwrap();
     assert_eq!(ev.0, s.escrow.address);
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("allowlist")
     );
-    assert!(bool::try_from_val(&s.env, &ev.2).unwrap());
+    assert_eq!(
+        AllowlistEnabledEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        AllowlistEnabledEvent { enabled: true }
+    );
 
     s.escrow.set_token_allowed(&s.token.address, &true);
     let ev = s.env.events().all().last().unwrap();
     assert_eq!(ev.0, s.escrow.address);
     assert_eq!(
-        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        u32::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        EVENT_SCHEMA_V
+    );
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(1).unwrap()).unwrap(),
         symbol_short!("tok_allow")
     );
-    let (tok, allowed): (Address, bool) = TryFromVal::try_from_val(&s.env, &ev.2).unwrap();
-    assert_eq!(tok, s.token.address);
-    assert!(allowed);
+    assert_eq!(
+        TokenAllowedEvent::try_from_val(&s.env, &ev.2).unwrap(),
+        TokenAllowedEvent {
+            token: s.token.address.clone(),
+            allowed: true,
+        }
+    );
 }
 
 #[test]
@@ -10718,10 +10890,12 @@ fn admin_sets_open_escrow_cap_and_emits_event() {
     s.escrow.set_max_open_escrows(&2);
 
     let (topics, data) = last_global_event(&s);
-    let topic: Symbol = topics.get(0).unwrap().try_into_val(&s.env).unwrap();
+    let version: u32 = topics.get(0).unwrap().try_into_val(&s.env).unwrap();
+    assert_eq!(version, EVENT_SCHEMA_V);
+    let topic: Symbol = topics.get(1).unwrap().try_into_val(&s.env).unwrap();
     assert_eq!(topic, symbol_short!("max_open"));
-    let value: u32 = data.try_into_val(&s.env).unwrap();
-    assert_eq!(value, 2);
+    let payload: MaxOpenEscrowsEvent = data.try_into_val(&s.env).unwrap();
+    assert_eq!(payload, MaxOpenEscrowsEvent { max: 2 });
 
     s.escrow.create_contract(
         &s.client,
@@ -11496,4 +11670,306 @@ fn sequential_reclaim_allows_batch_release_of_later_milestones() {
     assert_eq!(s.token.balance(&s.freelancer), 500 * U);
     assert_eq!(s.escrow.next_releasable(&id), None);
     assert_eq!(s.escrow.get_escrow_summary(&id).next_unreleased, None);
+}
+
+// ============================================================================
+// Versioned and typed admin & governance events
+// ============================================================================
+
+#[test]
+fn events_admin_rotation_topics_and_payloads() {
+    let s = setup();
+    let new_admin = Address::generate(&s.env);
+
+    s.escrow.propose_admin(&new_admin);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("adm_prop")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        AdminProposedEvent::try_from_val(&s.env, &data).unwrap(),
+        AdminProposedEvent {
+            current: s.admin.clone(),
+            new_admin: new_admin.clone(),
+        }
+    );
+
+    s.escrow.accept_admin();
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("adm_acc")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        AdminAcceptedEvent::try_from_val(&s.env, &data).unwrap(),
+        AdminAcceptedEvent {
+            old_admin: s.admin.clone(),
+            new_admin: new_admin.clone(),
+        }
+    );
+
+    s.escrow.propose_admin(&s.admin);
+    s.escrow.cancel_admin_proposal();
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("adm_cncl")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        AdminCancelledEvent::try_from_val(&s.env, &data).unwrap(),
+        AdminCancelledEvent {
+            pending: s.admin.clone(),
+        }
+    );
+}
+
+#[test]
+fn events_admin_role_set_topic_and_payload() {
+    let s = setup();
+    let pauser = Address::generate(&s.env);
+
+    s.escrow.grant_role(&Role::Pauser, &pauser);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("role_set")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        RoleSetEvent::try_from_val(&s.env, &data).unwrap(),
+        RoleSetEvent {
+            role: Role::Pauser,
+            account: pauser.clone(),
+            member: true,
+        }
+    );
+
+    s.escrow.revoke_role(&Role::Pauser, &pauser);
+    let (topics, data) = last_global_event(&s);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        RoleSetEvent::try_from_val(&s.env, &data).unwrap(),
+        RoleSetEvent {
+            role: Role::Pauser,
+            account: pauser,
+            member: false,
+        }
+    );
+}
+
+#[test]
+fn events_admin_pause_flags_topic_and_payload() {
+    let s = setup();
+    let flags = PAUSE_CREATE | PAUSE_DEPOSIT;
+
+    s.escrow.set_pause_flags(&s.admin, &flags);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("pause")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        PauseFlagsEvent::try_from_val(&s.env, &data).unwrap(),
+        PauseFlagsEvent { flags }
+    );
+}
+
+#[test]
+fn events_admin_fee_topics_and_payloads() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    let start = s.env.ledger().timestamp();
+    let eta = start + PARAM_DELAY_SECS;
+
+    s.escrow.schedule_fee_change(&250, &treasury);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("fee_sched")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        FeeScheduledEvent::try_from_val(&s.env, &data).unwrap(),
+        FeeScheduledEvent {
+            fee_bps: 250,
+            treasury: treasury.clone(),
+            eta,
+        }
+    );
+
+    s.escrow.cancel_fee_change();
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("fee_cncl")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        FeeCancelledEvent::try_from_val(&s.env, &data).unwrap(),
+        FeeCancelledEvent {
+            fee_bps: 250,
+            treasury: treasury.clone(),
+        }
+    );
+
+    s.escrow.schedule_fee_change(&300, &treasury);
+    s.env.ledger().set_timestamp(eta);
+    s.escrow.execute_fee_change();
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("fee_exec")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        FeeExecutedEvent::try_from_val(&s.env, &data).unwrap(),
+        FeeExecutedEvent {
+            fee_bps: 300,
+            treasury: treasury.clone(),
+        }
+    );
+
+    s.escrow.set_fee(&150, &treasury);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("fee_set")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        FeeSetEvent::try_from_val(&s.env, &data).unwrap(),
+        FeeSetEvent {
+            fee_bps: 150,
+            treasury,
+        }
+    );
+}
+
+#[test]
+fn events_admin_max_open_escrows_topic_and_payload() {
+    let s = setup();
+
+    s.escrow.set_max_open_escrows(&5);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("max_open")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        MaxOpenEscrowsEvent::try_from_val(&s.env, &data).unwrap(),
+        MaxOpenEscrowsEvent { max: 5 }
+    );
+}
+
+#[test]
+fn events_admin_allowlist_topics_and_payloads() {
+    let s = setup();
+
+    s.escrow.set_token_allowed(&s.token.address, &true);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("tok_allow")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        TokenAllowedEvent::try_from_val(&s.env, &data).unwrap(),
+        TokenAllowedEvent {
+            token: s.token.address.clone(),
+            allowed: true,
+        }
+    );
+
+    s.escrow.set_allowlist_enabled(&true);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("allowlist")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        AllowlistEnabledEvent::try_from_val(&s.env, &data).unwrap(),
+        AllowlistEnabledEvent { enabled: true }
+    );
+}
+
+#[test]
+fn events_admin_panel_topic_and_payload() {
+    let s = setup();
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    let m3 = Address::generate(&s.env);
+
+    s.escrow.set_panel(&vec![&s.env, m1, m2, m3], &2);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("panel")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        PanelEvent::try_from_val(&s.env, &data).unwrap(),
+        PanelEvent {
+            member_count: 3,
+            threshold: 2,
+        }
+    );
+}
+
+#[test]
+fn events_admin_upgrade_topics_and_payloads() {
+    let s = setup();
+    let hash = s
+        .env
+        .deployer()
+        .upload_contract_wasm(soroban_sdk::Bytes::from_slice(
+            &s.env,
+            &minimal_contract_wasm(),
+        ));
+    set_time(&s.env, 2_000);
+    let eta = 2_000 + UPGRADE_DELAY_SECS;
+
+    s.escrow.schedule_upgrade(&hash);
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("upg_sched")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        UpgradeScheduledEvent::try_from_val(&s.env, &data).unwrap(),
+        UpgradeScheduledEvent {
+            wasm_hash: hash.clone(),
+            eta,
+        }
+    );
+
+    s.escrow.cancel_upgrade();
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("upg_cncl")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        UpgradeCancelledEvent::try_from_val(&s.env, &data).unwrap(),
+        UpgradeCancelledEvent {
+            wasm_hash: hash.clone(),
+        }
+    );
+
+    s.escrow.schedule_upgrade(&hash);
+    set_time(&s.env, eta);
+    s.escrow.execute_upgrade();
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("upgraded")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        UpgradedEvent::try_from_val(&s.env, &data).unwrap(),
+        UpgradedEvent {
+            wasm_hash: hash,
+            new_version: 2,
+        }
+    );
+}
+
+#[test]
+fn events_admin_sweep_topic_and_payload() {
+    let s = setup();
+    let recipient = Address::generate(&s.env);
+    let surplus = 42 * U;
+
+    s.token_admin.mint(&s.escrow.address, &surplus);
+    let swept = s.escrow.sweep_surplus(&s.token.address, &recipient);
+    assert_eq!(swept, surplus);
+
+    let (topics, data) = last_global_event(&s);
+    let expected_topics: Vec<soroban_sdk::Val> =
+        (EVENT_SCHEMA_V, symbol_short!("sweep")).into_val(&s.env);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(
+        SweepEvent::try_from_val(&s.env, &data).unwrap(),
+        SweepEvent {
+            token: s.token.address.clone(),
+            to: recipient,
+            surplus,
+        }
+    );
 }

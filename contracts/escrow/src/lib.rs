@@ -498,6 +498,140 @@ pub struct EvidenceEvent {
     pub submitted_at: u64,
 }
 
+/// `(1, "adm_prop")` — current admin nominated a new admin.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposedEvent {
+    pub current: Address,
+    pub new_admin: Address,
+}
+
+/// `(1, "adm_acc")` — pending admin accepted control.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminAcceptedEvent {
+    pub old_admin: Address,
+    pub new_admin: Address,
+}
+
+/// `(1, "adm_cncl")` — current admin cancelled a pending nomination.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminCancelledEvent {
+    pub pending: Address,
+}
+
+/// `(1, "role_set")` — admin granted or revoked a role.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleSetEvent {
+    pub role: Role,
+    pub account: Address,
+    pub member: bool,
+}
+
+/// `(1, "pause")` — granular pause bitmask was updated.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseFlagsEvent {
+    pub flags: u32,
+}
+
+/// `(1, "fee_set")` — protocol fee and treasury were updated immediately.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeSetEvent {
+    pub fee_bps: u32,
+    pub treasury: Address,
+}
+
+/// `(1, "fee_sched")` — a timelocked protocol fee change was scheduled.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeScheduledEvent {
+    pub fee_bps: u32,
+    pub treasury: Address,
+    pub eta: u64,
+}
+
+/// `(1, "fee_cncl")` — a scheduled protocol fee change was cancelled.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeCancelledEvent {
+    pub fee_bps: u32,
+    pub treasury: Address,
+}
+
+/// `(1, "fee_exec")` — a scheduled protocol fee change was executed.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeExecutedEvent {
+    pub fee_bps: u32,
+    pub treasury: Address,
+}
+
+/// `(1, "max_open")` — per-client open-escrow cap was updated.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaxOpenEscrowsEvent {
+    pub max: u32,
+}
+
+/// `(1, "tok_allow")` — a token was added to or removed from the settlement-token allowlist.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenAllowedEvent {
+    pub token: Address,
+    pub allowed: bool,
+}
+
+/// `(1, "allowlist")` — token-allowlist enforcement mode was toggled.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AllowlistEnabledEvent {
+    pub enabled: bool,
+}
+
+/// `(1, "panel")` — arbiter panel configuration was updated.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PanelEvent {
+    pub member_count: u32,
+    pub threshold: u32,
+}
+
+/// `(1, "upg_sched")` — a timelocked contract upgrade was scheduled.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeScheduledEvent {
+    pub wasm_hash: BytesN<32>,
+    pub eta: u64,
+}
+
+/// `(1, "upg_cncl")` — a scheduled contract upgrade was cancelled.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeCancelledEvent {
+    pub wasm_hash: BytesN<32>,
+}
+
+/// `(1, "upgraded")` — a scheduled contract upgrade was executed.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradedEvent {
+    pub wasm_hash: BytesN<32>,
+    pub new_version: u32,
+}
+
+/// `(1, "sweep")` — untracked token surplus was swept to a recipient.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SweepEvent {
+    pub token: Address,
+    pub to: Address,
+    pub surplus: i128,
+}
+
 /// A pending two-party mutual settlement proposal.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -722,8 +856,7 @@ fn set_role(env: &Env, role: Role, account: Address, member: bool) -> Result<(),
     env.storage()
         .persistent()
         .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
-    env.events()
-        .publish((symbol_short!("role_set"), role), (account, member));
+    events::role_set(env, role, &account, member);
     Ok(())
 }
 
@@ -2139,8 +2272,7 @@ impl Escrow {
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
         bump_instance(&env);
-        env.events()
-            .publish((symbol_short!("adm_prop"),), (current, new_admin.clone()));
+        events::admin_proposed(&env, &current, &new_admin);
         Ok(())
     }
 
@@ -2159,8 +2291,7 @@ impl Escrow {
         env.storage().instance().set(&DataKey::Admin, &pending);
         env.storage().instance().remove(&DataKey::PendingAdmin);
         bump_instance(&env);
-        env.events()
-            .publish((symbol_short!("adm_acc"),), (old, pending));
+        events::admin_accepted(&env, &old, &pending);
         Ok(())
     }
 
@@ -2176,7 +2307,7 @@ impl Escrow {
             .ok_or(EscrowError::NoPendingAdmin)?;
         env.storage().instance().remove(&DataKey::PendingAdmin);
         bump_instance(&env);
-        env.events().publish((symbol_short!("adm_cncl"),), pending);
+        events::admin_cancelled(&env, &pending);
         Ok(())
     }
 
@@ -2214,7 +2345,7 @@ impl Escrow {
         }
         write_pause_flags(&env, flags);
         bump_instance(&env);
-        env.events().publish((symbol_short!("pause"),), flags);
+        events::pause_flags(&env, flags);
         Ok(())
     }
 
@@ -2240,8 +2371,7 @@ impl Escrow {
         env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
         env.storage().instance().set(&DataKey::Treasury, &treasury);
         bump_instance(&env);
-        env.events()
-            .publish((symbol_short!("fee_set"),), (fee_bps, treasury));
+        events::fee_set(&env, fee_bps, &treasury);
         Ok(())
     }
 
@@ -2277,8 +2407,7 @@ impl Escrow {
             .instance()
             .set(&DataKey::PendingFeeChange, &pending);
         bump_instance(&env);
-        env.events()
-            .publish((symbol_short!("fee_sched"),), (fee_bps, treasury, eta));
+        events::fee_scheduled(&env, fee_bps, &treasury, eta);
         Ok(())
     }
 
@@ -2296,10 +2425,7 @@ impl Escrow {
             .ok_or(EscrowError::NoPendingUpgrade)?;
         env.storage().instance().remove(&DataKey::PendingFeeChange);
         bump_instance(&env);
-        env.events().publish(
-            (symbol_short!("fee_cncl"),),
-            (pending.fee_bps, pending.treasury),
-        );
+        events::fee_cancelled(&env, pending.fee_bps, &pending.treasury);
         Ok(())
     }
 
@@ -2332,10 +2458,7 @@ impl Escrow {
             .instance()
             .set(&DataKey::Treasury, &pending.treasury);
         bump_instance(&env);
-        env.events().publish(
-            (symbol_short!("fee_exec"),),
-            (pending.fee_bps, pending.treasury),
-        );
+        events::fee_executed(&env, pending.fee_bps, &pending.treasury);
         Ok(())
     }
 
@@ -2370,13 +2493,16 @@ impl Escrow {
     /// Emergency exit after a prolonged pause: once the contract has been
     /// paused continuously for `EMERGENCY_EXIT_DELAY_SECS`, the client or the
     /// freelancer can unwind a `Created` / `Funded` / `Disputed` escrow at its
-    /// last agreed state. Unreleased funds return to the client (pro-rata to
-    /// funders), except funds backing milestones the freelancer already
-    /// submitted, which go to the freelancer; a `Disputed` escrow is split
-    /// 50/50 with the rounding remainder to the client, and any dispute bond
-    /// returns to its opener. The escrow ends `Cancelled`. Deliberately works
-    /// while paused (and while frozen): it is the guaranteed way out. Note the
-    /// admin can delay it by toggling the pause, which restarts the clock.
+    /// last agreed state, or collect committed funds still held in a `Cancelled`
+    /// escrow (`funded_amount > released_amount`). Unreleased funds return to
+    /// the client (pro-rata to funders), except funds backing milestones the
+    /// freelancer already submitted, which go to the freelancer; a `Disputed`
+    /// escrow is split 50/50 with the rounding remainder to the client, and any
+    /// dispute bond returns to its opener. Non-cancelled escrows end `Cancelled`
+    /// and record their close time; already-`Cancelled` escrows keep their
+    /// original close state without decrementing `OpenCount` again. Deliberately
+    /// works while paused (and while frozen): it is the guaranteed way out. Note
+    /// the admin can delay it by toggling the pause, which restarts the clock.
     /// Emits `("emerg", id) -> (to_client, to_freelancer)`.
     pub fn emergency_withdraw(env: Env, id: u64, caller: Address) -> Result<(), EscrowError> {
         caller.require_auth();
@@ -2397,9 +2523,13 @@ impl Escrow {
         if !available {
             return Err(EscrowError::EmergencyExitNotAvailable);
         }
+        let already_cancelled = c.status == ContractStatus::Cancelled;
         if !matches!(
             c.status,
-            ContractStatus::Created | ContractStatus::Funded | ContractStatus::Disputed
+            ContractStatus::Created
+                | ContractStatus::Funded
+                | ContractStatus::Disputed
+                | ContractStatus::Cancelled
         ) {
             return Err(EscrowError::InvalidStatus);
         }
@@ -2407,6 +2537,9 @@ impl Escrow {
             .funded_amount
             .checked_sub(c.released_amount)
             .ok_or(EscrowError::ArithmeticOverflow)?;
+        if already_cancelled && held <= 0 {
+            return Err(EscrowError::InvalidStatus);
+        }
         let to_freelancer = if c.status == ContractStatus::Disputed {
             held / 2
         } else {
@@ -2432,12 +2565,17 @@ impl Escrow {
             .released_amount
             .checked_add(to_freelancer)
             .ok_or(EscrowError::ArithmeticOverflow)?;
-        c.refunded_amount = to_client;
+        c.refunded_amount = c
+            .refunded_amount
+            .checked_add(to_client)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
         c.funded_amount = c.released_amount;
-        // Dedicated emergency edge (outside the normal lifecycle machine):
-        // Created / Funded / Disputed -> Cancelled.
-        c.status = ContractStatus::Cancelled;
-        record_closed_at(&env, &c);
+        if !already_cancelled {
+            // Dedicated emergency edge (outside the normal lifecycle machine):
+            // Created / Funded / Disputed -> Cancelled.
+            c.status = ContractStatus::Cancelled;
+            record_closed_at(&env, &c);
+        }
         sub_liability(&env, &c.token, held)?;
         // Return any dispute bond to whoever posted it.
         let bond_key = DataKey::DisputeBond(id);
@@ -2483,8 +2621,7 @@ impl Escrow {
             return Err(EscrowError::NoSurplus);
         }
         transfer_checked(&env, &token, &this, &to, surplus)?;
-        env.events()
-            .publish((symbol_short!("sweep"), token), (to, surplus));
+        events::sweep(&env, &token, &to, surplus);
         Ok(surplus)
     }
 
@@ -2579,7 +2716,7 @@ impl Escrow {
         require_admin(&env)?;
         env.storage().instance().set(&DataKey::MaxOpenEscrows, &max);
         bump_instance(&env);
-        env.events().publish((symbol_short!("max_open"),), max);
+        events::max_open_escrows(&env, max);
         Ok(())
     }
 
@@ -2604,8 +2741,7 @@ impl Escrow {
         env.storage()
             .persistent()
             .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
-        env.events()
-            .publish((symbol_short!("tok_allow"),), (token, allowed));
+        events::token_allowed(&env, &token, allowed);
         Ok(())
     }
 
@@ -2627,7 +2763,7 @@ impl Escrow {
             .instance()
             .set(&DataKey::AllowlistEnabled, &enabled);
         bump_instance(&env);
-        env.events().publish((symbol_short!("allowlist"),), enabled);
+        events::allowlist_enabled(&env, enabled);
         Ok(())
     }
 
@@ -3497,8 +3633,7 @@ impl Escrow {
             .instance()
             .set(&DataKey::Panel, &Panel { members, threshold });
         bump_instance(&env);
-        env.events()
-            .publish((symbol_short!("panel"),), (len, threshold));
+        events::panel(&env, len, threshold);
         Ok(())
     }
 
@@ -5254,8 +5389,7 @@ impl Escrow {
             .instance()
             .set(&DataKey::PendingUpgrade, &pending);
         bump_instance(&env);
-        env.events()
-            .publish((symbol_short!("upg_sched"),), (wasm_hash, eta));
+        events::upgrade_scheduled(&env, &wasm_hash, eta);
         Ok(())
     }
 
@@ -5273,8 +5407,7 @@ impl Escrow {
             .ok_or(EscrowError::NoPendingUpgrade)?;
         env.storage().instance().remove(&DataKey::PendingUpgrade);
         bump_instance(&env);
-        env.events()
-            .publish((symbol_short!("upg_cncl"),), pending.wasm_hash);
+        events::upgrade_cancelled(&env, &pending.wasm_hash);
         Ok(())
     }
 
@@ -5320,10 +5453,7 @@ impl Escrow {
         // Install the new WASM — this replaces the executing contract's code.
         env.deployer()
             .update_current_contract_wasm(pending.wasm_hash.clone());
-        env.events().publish(
-            (symbol_short!("upgraded"),),
-            (pending.wasm_hash, new_version),
-        );
+        events::upgraded(&env, &pending.wasm_hash, new_version);
         Ok(())
     }
 
@@ -5438,6 +5568,10 @@ mod events {
 
     fn escrow_topic(name: Symbol, id: u64) -> (u32, Symbol, u64) {
         (EVENT_SCHEMA_V, name, id)
+    }
+
+    fn global_topic(name: Symbol) -> (u32, Symbol) {
+        (EVENT_SCHEMA_V, name)
     }
 
     /// Emits `(EVENT_SCHEMA_V, "init")` with the initialized `admin` address.
@@ -5669,6 +5803,168 @@ mod events {
         env.events().publish(
             escrow_topic(symbol_short!("terms"), id),
             TermsEvent { terms_hash },
+        );
+    }
+
+    pub fn admin_proposed(env: &Env, current: &Address, new_admin: &Address) {
+        env.events().publish(
+            global_topic(symbol_short!("adm_prop")),
+            AdminProposedEvent {
+                current: current.clone(),
+                new_admin: new_admin.clone(),
+            },
+        );
+    }
+
+    pub fn admin_accepted(env: &Env, old_admin: &Address, new_admin: &Address) {
+        env.events().publish(
+            global_topic(symbol_short!("adm_acc")),
+            AdminAcceptedEvent {
+                old_admin: old_admin.clone(),
+                new_admin: new_admin.clone(),
+            },
+        );
+    }
+
+    pub fn admin_cancelled(env: &Env, pending: &Address) {
+        env.events().publish(
+            global_topic(symbol_short!("adm_cncl")),
+            AdminCancelledEvent {
+                pending: pending.clone(),
+            },
+        );
+    }
+
+    pub fn role_set(env: &Env, role: Role, account: &Address, member: bool) {
+        env.events().publish(
+            global_topic(symbol_short!("role_set")),
+            RoleSetEvent {
+                role,
+                account: account.clone(),
+                member,
+            },
+        );
+    }
+
+    pub fn pause_flags(env: &Env, flags: u32) {
+        env.events().publish(
+            global_topic(symbol_short!("pause")),
+            PauseFlagsEvent { flags },
+        );
+    }
+
+    pub fn fee_set(env: &Env, fee_bps: u32, treasury: &Address) {
+        env.events().publish(
+            global_topic(symbol_short!("fee_set")),
+            FeeSetEvent {
+                fee_bps,
+                treasury: treasury.clone(),
+            },
+        );
+    }
+
+    pub fn fee_scheduled(env: &Env, fee_bps: u32, treasury: &Address, eta: u64) {
+        env.events().publish(
+            global_topic(symbol_short!("fee_sched")),
+            FeeScheduledEvent {
+                fee_bps,
+                treasury: treasury.clone(),
+                eta,
+            },
+        );
+    }
+
+    pub fn fee_cancelled(env: &Env, fee_bps: u32, treasury: &Address) {
+        env.events().publish(
+            global_topic(symbol_short!("fee_cncl")),
+            FeeCancelledEvent {
+                fee_bps,
+                treasury: treasury.clone(),
+            },
+        );
+    }
+
+    pub fn fee_executed(env: &Env, fee_bps: u32, treasury: &Address) {
+        env.events().publish(
+            global_topic(symbol_short!("fee_exec")),
+            FeeExecutedEvent {
+                fee_bps,
+                treasury: treasury.clone(),
+            },
+        );
+    }
+
+    pub fn max_open_escrows(env: &Env, max: u32) {
+        env.events().publish(
+            global_topic(symbol_short!("max_open")),
+            MaxOpenEscrowsEvent { max },
+        );
+    }
+
+    pub fn token_allowed(env: &Env, token: &Address, allowed: bool) {
+        env.events().publish(
+            global_topic(symbol_short!("tok_allow")),
+            TokenAllowedEvent {
+                token: token.clone(),
+                allowed,
+            },
+        );
+    }
+
+    pub fn allowlist_enabled(env: &Env, enabled: bool) {
+        env.events().publish(
+            global_topic(symbol_short!("allowlist")),
+            AllowlistEnabledEvent { enabled },
+        );
+    }
+
+    pub fn panel(env: &Env, member_count: u32, threshold: u32) {
+        env.events().publish(
+            global_topic(symbol_short!("panel")),
+            PanelEvent {
+                member_count,
+                threshold,
+            },
+        );
+    }
+
+    pub fn upgrade_scheduled(env: &Env, wasm_hash: &BytesN<32>, eta: u64) {
+        env.events().publish(
+            global_topic(symbol_short!("upg_sched")),
+            UpgradeScheduledEvent {
+                wasm_hash: wasm_hash.clone(),
+                eta,
+            },
+        );
+    }
+
+    pub fn upgrade_cancelled(env: &Env, wasm_hash: &BytesN<32>) {
+        env.events().publish(
+            global_topic(symbol_short!("upg_cncl")),
+            UpgradeCancelledEvent {
+                wasm_hash: wasm_hash.clone(),
+            },
+        );
+    }
+
+    pub fn upgraded(env: &Env, wasm_hash: &BytesN<32>, new_version: u32) {
+        env.events().publish(
+            global_topic(symbol_short!("upgraded")),
+            UpgradedEvent {
+                wasm_hash: wasm_hash.clone(),
+                new_version,
+            },
+        );
+    }
+
+    pub fn sweep(env: &Env, token: &Address, to: &Address, surplus: i128) {
+        env.events().publish(
+            global_topic(symbol_short!("sweep")),
+            SweepEvent {
+                token: token.clone(),
+                to: to.clone(),
+                surplus,
+            },
         );
     }
 }
