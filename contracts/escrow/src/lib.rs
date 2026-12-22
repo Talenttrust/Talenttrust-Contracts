@@ -1436,6 +1436,59 @@ fn bump_instance(env: &Env) {
         .extend_ttl(PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
 }
 
+/// Extends the TTL of one escrow entry (versioned or legacy key, or its receipt
+/// once compacted) and every existing per-escrow side entry. Returns `false` if
+/// the escrow does not exist.
+fn extend_one_escrow_ttl(env: &Env, id: u64) -> bool {
+    let mut found = extend_if_present(env, &DataKey::ContractV(id));
+    found |= extend_if_present(env, &DataKey::Contract(id));
+    found |= extend_if_present(env, &DataKey::Receipt(id));
+    if !found {
+        return false;
+    }
+    let keys = [
+        DataKey::FundBy(id),
+        DataKey::Funders(id),
+        DataKey::Frozen(id),
+        DataKey::Payout(id),
+        DataKey::Team(id),
+        DataKey::ClosedAt(id),
+        DataKey::Sequential(id),
+        DataKey::Terms(id),
+        DataKey::MilestoneSpecs(id),
+        DataKey::DisputeBond(id),
+        DataKey::Settlement(id),
+        DataKey::DisputeOpenedAt(id),
+        DataKey::MilestoneDue(id),
+        DataKey::Evidence(id),
+        DataKey::ReviewWindow(id),
+        DataKey::EscrowFee(id),
+        DataKey::Bonus(id),
+        DataKey::Votes(id),
+        DataKey::ChangeOrder(id),
+        DataKey::Resigned(id),
+        DataKey::Rating(id),
+        DataKey::RatingWeight(id),
+        DataKey::ClientRated(id),
+        DataKey::Stream(id),
+        DataKey::Amendment(id),
+        DataKey::AmendNonce(id),
+    ];
+    for key in keys.iter() {
+        extend_if_present(env, key);
+    }
+    if let Ok(c) = load(env, id) {
+        for i in 0..c.milestones.len() {
+            extend_if_present(env, &DataKey::Submitted(id, i));
+            extend_if_present(env, &DataKey::Delivery(id, i));
+            extend_if_present(env, &DataKey::MilestonePaid(id, i));
+            extend_if_present(env, &DataKey::MilestoneReclaimed(id, i));
+        }
+    }
+    bump_instance(env);
+    true
+}
+
 // ── Shared storage primitives ──────────────────────────────────────────────
 // One write/read/remove/bump helper per storage tier replaces the dozens of
 // inline `env.storage()...set/extend_ttl` sequences that used to be pasted
@@ -6301,9 +6354,21 @@ Ok(())
     /// exists to `PERSISTENT_TTL_EXTEND`. The caller pays the rent extension.
     /// `ContractNotFound` if the escrow does not exist.
     pub fn extend_escrow_ttl(env: Env, id: u64) -> Result<(), EscrowError> {
+        if extend_one_escrow_ttl(&env, id) {
+            Ok(())
+        } else {
+            Err(EscrowError::ContractNotFound)
         if !extend_one_escrow_ttl(&env, id) {
-            return Err(EscrowError::ContractNotFound);
         }
+    }
+
+    /// Permissionless batch keep-alive: applies the same TTL extension as
+    /// `extend_escrow_ttl` to each id in `ids`. At most `MAX_MIGRATE_BATCH` (50)
+    /// ids per call (`InvalidAmount` otherwise); unknown ids are skipped.
+    /// Returns how many escrows were extended.
+    pub fn extend_escrows_ttl(env: Env, ids: Vec<u64>) -> Result<u32, EscrowError> {
+        if ids.len() > MAX_MIGRATE_BATCH {
+            return Err(EscrowError::InvalidAmount);
             DataKey::Approvers(id),
             DataKey::ApprovalThreshold(id),
         bump_instance(&env);
@@ -6318,6 +6383,10 @@ Ok(())
         if ids.len() > MAX_MIGRATE_BATCH {
             return Err(EscrowError::InvalidAmount);
         }
+        let mut extended: u32 = 0;
+        for id in ids.iter() {
+            if extend_one_escrow_ttl(&env, id) {
+                extended += 1;
                 extend_if_present(&env, &DataKey::Approvals(id, i));
         let mut extended: u32 = 0;
         for id in ids.iter() {
@@ -6325,6 +6394,7 @@ Ok(())
                 extended += 1;
             }
         }
+        Ok(extended)
         if extended > 0 {
             bump_instance(&env);
         }

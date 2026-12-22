@@ -10804,6 +10804,91 @@ fn extend_escrow_ttl_keeps_remaining_side_entries_alive() {
 }
 
 #[test]
+fn extend_escrows_ttl_batch_counts_live_compacted_and_unknown() {
+    let s = setup();
+    let live = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 50 * U],
+    );
+    s.escrow.deposit_funds(&live, &(150 * U));
+    s.escrow.submit_milestone(&live, &0);
+    s.escrow.deliver(&live, &0, &hash32(&s.env, 1));
+    let compacted = compacted_escrow(&s);
+
+    s.env.ledger().set_sequence_number(QUIET);
+    assert!(escrow_ttl(&s, live) < PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &DataKey::Submitted(live, 0)) < PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &DataKey::Delivery(live, 0)) < PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &DataKey::Receipt(compacted)) < PERSISTENT_TTL_THRESHOLD);
+
+    let extended = s.escrow.extend_escrows_ttl(&vec![
+        &s.env,
+        live,
+        compacted,
+        9_999u64,
+    ]);
+    assert_eq!(extended, 2);
+
+    assert_eq!(escrow_ttl(&s, live), PERSISTENT_TTL_EXTEND);
+    assert_eq!(persistent_ttl(&s, &DataKey::FundBy(live)), PERSISTENT_TTL_EXTEND);
+    assert_eq!(
+        persistent_ttl(&s, &DataKey::Submitted(live, 0)),
+        PERSISTENT_TTL_EXTEND
+    );
+    assert_eq!(
+        persistent_ttl(&s, &DataKey::Delivery(live, 0)),
+        PERSISTENT_TTL_EXTEND
+    );
+    assert_eq!(
+        persistent_ttl(&s, &DataKey::Receipt(compacted)),
+        PERSISTENT_TTL_EXTEND
+    );
+    assert!(instance_ttl(&s) >= PERSISTENT_TTL_THRESHOLD);
+}
+
+#[test]
+fn extend_escrows_ttl_rejects_more_than_max_batch() {
+    let s = setup();
+    let mut ids = Vec::new(&s.env);
+    for i in 0u64..50u64 {
+        ids.push_back(i);
+    }
+    assert_eq!(ids.len(), MAX_MIGRATE_BATCH);
+    assert_eq!(s.escrow.extend_escrows_ttl(&ids), 0);
+    ids.push_back(50u64);
+    assert_eq!(
+        s.escrow.try_extend_escrows_ttl(&ids),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+}
+
+#[test]
+fn extend_escrows_ttl_max_batch_cost_stays_visible() {
+    let s = setup();
+    let mut ids = Vec::new(&s.env);
+    for _ in 0..MAX_MIGRATE_BATCH {
+        let id = s.escrow.create_contract(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 100 * U],
+        );
+        ids.push_back(id);
+    }
+    s.env.ledger().set_sequence_number(QUIET);
+    assert_eq!(s.escrow.extend_escrows_ttl(&ids), MAX_MIGRATE_BATCH);
+    let res = s.env.cost_estimate().resources();
+    assert!(
+        res.write_entries >= MAX_MIGRATE_BATCH,
+        "50-id call write_entries {} below one per escrow",
+        res.write_entries
+    );
+    assert!(res.write_bytes > 0);
+}
+
+#[test]
 fn extend_reputation_ttl_keeps_reputation_alive() {
     let s = setup();
     let id = s.escrow.create_contract(
