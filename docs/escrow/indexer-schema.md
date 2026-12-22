@@ -63,6 +63,22 @@ preconditions for each emission are in [events-auth.md](../events-auth.md).
 | `(1, "resolved", id)` | `ResolvedEvent { to_freelancer, to_client, status, bond_recipient, bond }` |
 | `(1, "cancel", id)` | `CancelEvent { refund, to, status }` |
 | `(1, "rep", id)` | `ReputationEvent { freelancer, rating, completed_contracts, total_rating, weight }` |
+| `(1, "chg_prop", id)` | `ChangeOrderProposedEvent { added, added_total }` |
+| `(1, "chg_ord", id)` | `ChangeOrderAcceptedEvent { added, added_total }` |
+| `(1, "chg_rej", id)` | `ChangeOrderRejectedEvent { id }` |
+| `(1, "m_due", id)` | `MilestoneDueEvent { dates }` |
+| `(1, "reclaim", id)` | `MilestoneReclaimedEvent { index, refund }` |
+| `(1, "payout", id)` | `PayoutAddressEvent { previous, payout }` |
+| `(1, "team", id)` | `TeamSplitEvent { payees }` |
+| `(1, "seq", id)` | `SequentialEvent { sequential }` |
+| `(1, "frozen", id)` | `FrozenEvent { reason }` |
+| `(1, "unfrozen", id)` | `UnfrozenEvent { id }` |
+| `(1, "compact", id)` | `CompactedEvent { id }` |
+| `(1, "migrated")` | `MigratedEvent { migrated }` |
+| `(1, "rep_cli", id)` | `ClientRatingEvent { client, rating }` |
+| `(1, "rep_void", id)` | `RatingVoidedEvent { freelancer, rating, reason }` |
+| `(1, "voted", id)` | `PanelVoteEvent { member, freelancer_bps }` |
+| `(1, "vote", id)` | `PanelVoteTallyEvent { voter, freelancer_bps }` |
 
 ### Inline payloads
 
@@ -76,22 +92,12 @@ preconditions for each emission are in [events-auth.md](../events-auth.md).
 | `("fee_set",)` | `(fee_bps, treasury)` |
 | `("emerg", id)` | `(to_client, to_freelancer)` |
 | `("sweep", token)` | `(to, surplus)` |
-| `("payout", id)` | `(old_payout, payout)` |
-| `("frozen", id)` | `reason: Symbol` |
-| `("unfrozen", id)` | `()` |
-| `("seq", id)` | `true` |
-| `("team", id)` | `payee_count: u32` |
 | `("submit", id)` | `(index, submitted_at)` |
 | `("claim", id)` | `(index, remaining)` |
 | `("rel_part", id)` | `(index, amount, remaining_after)` |
 | `("rel_batch", id)` | `(count, total)` |
 | `("bonus", id)` | `(amount, cumulative)` |
 | `("panel",)` | `(len, threshold)` |
-| `("voted", id)` | `(member, freelancer_bps)` |
-| `("vote", id)` | `(voter, freelancer_bps)` |
-| `("chg_prop", id)` | `(added_count, added_total)` |
-| `("chg_ord", id)` | `(added_count, added_total)` |
-| `("chg_rej", id)` | `()` |
 | `("terms", id)` | `terms_hash: BytesN<32>` |
 | `("deliver", id)` | `(index, delivery_hash)` |
 | `("expired", id)` | `refund: i128` |
@@ -99,14 +105,10 @@ preconditions for each emission are in [events-auth.md](../events-auth.md).
 | `("settled", id)` | `(to_freelancer, to_client)` |
 | `("settle_w", id)` | `proposer: Address` |
 | `("resign", id)` | `refund: i128` |
-| `("rep_cli", id)` | `(client, rating)` |
-| `("rep_void", id)` | `(freelancer, rating, reason)` |
-| `("migrated",)` | `migrated: u32` |
 | `("stream_wd", id)` | `amount: i128` |
 | `("stream_st", id)` | `(to_freelancer, to_client)` |
 | `("amend_p", id)` | `(proposer, nonce)` |
 | `("amended", id)` | `(old_total, new_total, refunded)` |
-| `("compact", id)` | `id: u64` |
 | `("upg_sched",)` | `(wasm_hash, eta)` |
 | `("upg_cncl",)` | `wasm_hash: BytesN<32>` |
 | `("upgraded",)` | `(wasm_hash, new_version)` |
