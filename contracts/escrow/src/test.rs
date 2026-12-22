@@ -7481,6 +7481,192 @@ fn emergency_withdraw_pays_submitted_work_and_keeps_balances_consistent() {
     assert_eq!(s.token.balance(&s.client), 1_000 * U - 100 * U);
 }
 
+#[test]
+fn emergency_withdraw_stream_pays_vested_at_40_percent() {
+    let s = setup();
+    // The emergency exit needs a >= 30-day pause, so the stream must span
+    // longer than that to still be partially vested at the exit time.
+    let end = 10 * EMERGENCY_EXIT_DELAY_SECS;
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &0,
+        &end,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 1);
+    s.escrow.set_paused(&s.admin, &true);
+    let exit_at = 4 * EMERGENCY_EXIT_DELAY_SECS; // 40% vested
+    at_time(&s.env, exit_at);
+
+    s.escrow.emergency_withdraw(&id, &s.freelancer);
+
+    let ev = s.env.events().all().last().unwrap();
+    assert_eq!(ev.0, s.escrow.address);
+    assert_eq!(
+        Symbol::try_from_val(&s.env, &ev.1.get(0).unwrap()).unwrap(),
+        symbol_short!("emerg")
+    );
+    assert_eq!(
+        <(i128, i128)>::try_from_val(&s.env, &ev.2).unwrap(),
+        (60 * U, 40 * U)
+    );
+    assert_eq!(s.token.balance(&s.freelancer), 40 * U);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - 40 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Cancelled);
+    assert_eq!(c.released_amount, 40 * U);
+    assert_eq!(c.refunded_amount, 60 * U);
+    assert_eq!(c.funded_amount, c.released_amount);
+    assert!(!c.milestones.get(0).unwrap().released);
+    // Vesting freezes at the emergency exit time.
+    assert_eq!(
+        s.escrow.get_stream(&id),
+        Stream {
+            start: 0,
+            end,
+            withdrawn: 40 * U,
+            stopped_at: Some(exit_at),
+        }
+    );
+    at_time(&s.env, exit_at + EMERGENCY_EXIT_DELAY_SECS);
+    assert_eq!(s.escrow.vested(&id), 40 * U);
+    assert_eq!(
+        s.escrow.try_emergency_withdraw(&id, &s.client),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
+fn emergency_withdraw_stream_partially_withdrawn() {
+    let s = setup();
+    let end = 10 * EMERGENCY_EXIT_DELAY_SECS;
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &0,
+        &end,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 3 * EMERGENCY_EXIT_DELAY_SECS);
+    assert_eq!(s.escrow.withdraw_vested(&id), 30 * U);
+    s.escrow.set_paused(&s.admin, &true);
+    let exit_at = 6 * EMERGENCY_EXIT_DELAY_SECS; // 60% vested, 30 * U already withdrawn
+    at_time(&s.env, exit_at);
+
+    s.escrow.emergency_withdraw(&id, &s.client);
+
+    // Only the unwithdrawn vested part (60 - 30 = 30%) is paid out.
+    assert_eq!(s.token.balance(&s.freelancer), 60 * U);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - 60 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Cancelled);
+    assert_eq!(c.released_amount, 60 * U);
+    assert_eq!(c.refunded_amount, 40 * U);
+    assert_eq!(c.funded_amount, c.released_amount);
+    assert_eq!(
+        s.escrow.get_stream(&id),
+        Stream {
+            start: 0,
+            end,
+            withdrawn: 60 * U,
+            stopped_at: Some(exit_at),
+        }
+    );
+}
+
+#[test]
+fn emergency_withdraw_stream_fully_vested_releases_milestone() {
+    let s = setup();
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &0,
+        &10_000,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 1);
+    s.escrow.set_paused(&s.admin, &true);
+    let exit_at = 1 + EMERGENCY_EXIT_DELAY_SECS;
+    at_time(&s.env, exit_at); // well past stream.end
+
+    s.escrow.emergency_withdraw(&id, &s.client);
+
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+    assert_eq!(s.token.balance(&s.client), 900 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Cancelled);
+    assert_eq!(c.released_amount, 100 * U);
+    assert_eq!(c.refunded_amount, 0);
+    assert_eq!(c.funded_amount, c.released_amount);
+    assert!(c.milestones.get(0).unwrap().released);
+    assert_eq!(
+        s.escrow.get_stream(&id),
+        Stream {
+            start: 0,
+            end: 10_000,
+            withdrawn: 100 * U,
+            stopped_at: Some(exit_at),
+        }
+    );
+}
+
+#[test]
+fn emergency_withdraw_stream_fee_and_liability() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    set_fee_timelocked(&s, 100, &treasury);
+    let end = 10 * EMERGENCY_EXIT_DELAY_SECS;
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &0,
+        &end,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    // A second escrow stays active so liability must not be zeroed out.
+    let other = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 200 * U],
+    );
+    s.escrow.deposit_funds(&other, &(200 * U));
+    at_time(&s.env, 1);
+    s.escrow.set_paused(&s.admin, &true);
+    let exit_at = 4 * EMERGENCY_EXIT_DELAY_SECS;
+    at_time(&s.env, exit_at);
+
+    s.escrow.emergency_withdraw(&id, &s.freelancer);
+
+    let fee = mul_bps(40 * U, 100);
+    assert_eq!(s.token.balance(&treasury), fee);
+    assert_eq!(s.token.balance(&s.freelancer), 40 * U - fee);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - 40 * U - 200 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 200 * U);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 200 * U);
+    assert_eq!(s.escrow.get_stream(&id).stopped_at, Some(exit_at));
+    // The other escrow is unaffected and can still be unwound.
+    s.escrow.emergency_withdraw(&other, &s.client);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - 40 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+}
+
 // ---------------------------------------------------------------------------
 // Freelancer resignation
 // ---------------------------------------------------------------------------

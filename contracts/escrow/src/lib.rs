@@ -2265,11 +2265,15 @@ impl Escrow {
     /// freelancer can unwind a `Created` / `Funded` / `Disputed` escrow at its
     /// last agreed state. Unreleased funds return to the client (pro-rata to
     /// funders), except funds backing milestones the freelancer already
-    /// submitted, which go to the freelancer; a `Disputed` escrow is split
-    /// 50/50 with the rounding remainder to the client, and any dispute bond
-    /// returns to its opener. The escrow ends `Cancelled`. Deliberately works
-    /// while paused (and while frozen): it is the guaranteed way out. Note the
-    /// admin can delay it by toggling the pause, which restarts the clock.
+    /// submitted, which go to the freelancer. For `Funded` stream escrows, the
+    /// freelancer instead receives whatever vested but was not withdrawn at
+    /// the exit time (`stopped_at` is set to freeze vesting, and the milestone
+    /// is released if fully vested), matching `stop_stream`. A `Disputed`
+    /// escrow is split 50/50 with the rounding remainder to the client, and any
+    /// dispute bond returns to its opener. The escrow ends `Cancelled`.
+    /// Deliberately works while paused (and while frozen): it is the
+    /// guaranteed way out. Note the admin can delay it by toggling the pause,
+    /// which restarts the clock.
     /// Emits `("emerg", id) -> (to_client, to_freelancer)`.
     pub fn emergency_withdraw(env: Env, id: u64, caller: Address) -> Result<(), EscrowError> {
         caller.require_auth();
@@ -2300,8 +2304,36 @@ impl Escrow {
             .funded_amount
             .checked_sub(c.released_amount)
             .ok_or(EscrowError::ArithmeticOverflow)?;
+        let stream = if c.status == ContractStatus::Funded && is_stream(&env, id) {
+            load_stream(&env, id)
+        } else {
+            None
+        };
         let to_freelancer = if c.status == ContractStatus::Disputed {
             held / 2
+        } else if let Some(mut stream) = stream {
+            // Streams pay out through vesting, not submitted milestones.
+            // Freeze vesting at the exit time and pay the unwithdrawn vested
+            // part, just as `stop_stream` would.
+            stream.stopped_at = Some(env.ledger().timestamp());
+            let vested = stream_vested(&env, &c, &stream);
+            let due = vested
+                .checked_sub(stream.withdrawn)
+                .ok_or(EscrowError::ArithmeticOverflow)?
+                .max(0)
+                .min(held);
+            stream.withdrawn = stream
+                .withdrawn
+                .checked_add(due)
+                .ok_or(EscrowError::ArithmeticOverflow)?;
+            if stream.withdrawn >= c.total_amount {
+                let mut m = c.milestones.get(0).unwrap();
+                m.released = true;
+                c.milestones.set(0, m);
+            }
+            clear_settlement(&env, id);
+            save_stream(&env, id, &stream);
+            due
         } else {
             let committed = submitted_backing(&env, &c)?.min(held);
             if committed > 0 {
