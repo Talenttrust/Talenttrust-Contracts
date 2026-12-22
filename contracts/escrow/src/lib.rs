@@ -659,6 +659,8 @@ enum DataKey {
     /// Dispute evidence `(submitter, hash, submitted_at)` in submission order.
     Evidence(u64),
     PendingPanel,
+    /// Optional vesting cliff timestamp for a stream escrow.
+    StreamCliff(u64),
 }
 
 #[contract]
@@ -1563,6 +1565,14 @@ pub fn vested_at(env: &Env, amount: i128, start: u64, end: u64, at: u64) -> i128
 
 fn stream_vested(env: &Env, c: &EscrowContract, stream: &Stream) -> i128 {
     let at = stream.stopped_at.unwrap_or_else(|| env.ledger().timestamp());
+    let cliff = env
+        .storage()
+        .persistent()
+        .get(&DataKey::StreamCliff(c.id))
+        .unwrap_or(stream.start);
+    if at < cliff {
+        return 0;
+    }
     vested_at(env, c.total_amount, stream.start, stream.end, at)
 }
 
@@ -1672,9 +1682,10 @@ pub fn mul_bps(amount: i128, bps: u32) -> i128 {
     (amount / d) * bps + ((amount % d) * bps) / d
 }
 
-/// Splits the held balance of a disputed escrow: `freelancer_bps` (0..=10000)
-/// of the held amount goes to the freelancer side, the rest is refunded to the
-/// client. Shared by `resolve_dispute` and the arbiter panel (`vote_resolution`).
+/// Splits a disputed escrow: `freelancer_bps` (0..=10000) of its distributable
+/// amount goes to the freelancer side, and the rest of the held balance is
+/// refunded to the client. For streams, distributable value is vested but
+/// unwithdrawn. Shared by `resolve_dispute` and the arbiter panel (`vote_resolution`).
 ///
 /// The dispute bond is settled separately and is never part of `held`:
 /// `bond_to_opener = Some(true)` returns it to the opener, `Some(false)` sends it
@@ -1692,7 +1703,16 @@ fn settle(
         .funded_amount
         .checked_sub(c.released_amount)
         .ok_or(EscrowError::ArithmeticOverflow)?;
-    let to_freelancer = mul_bps(held, freelancer_bps);
+    let distributable = if let Some(stream) = load_stream(env, c.id) {
+        stream_vested(env, &c, &stream)
+            .checked_sub(stream.withdrawn)
+            .ok_or(EscrowError::ArithmeticOverflow)?
+            .max(0)
+            .min(held)
+    } else {
+        held
+    };
+    let to_freelancer = mul_bps(distributable, freelancer_bps);
     let to_client = held
         .checked_sub(to_freelancer)
         .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -4621,6 +4641,7 @@ impl Escrow {
             DataKey::RatingWeight(id),
             DataKey::ClientRated(id),
             DataKey::Stream(id),
+            DataKey::StreamCliff(id),
             DataKey::Amendment(id),
             DataKey::AmendNonce(id),
             DataKey::AcceptanceRequired(id),
@@ -4727,6 +4748,31 @@ impl Escrow {
                 stopped_at: None,
             },
         );
+        Ok(id)
+    }
+
+    /// Creates a stream escrow with an optional cliff. Nothing vests before
+    /// `cliff`; from then on vesting follows the linear `start..end` schedule.
+    /// Requires `start <= cliff < end` and the usual minimum stream duration.
+    pub fn create_stream_with_cliff(
+        env: Env,
+        client: Address,
+        freelancer: Address,
+        token: Address,
+        amount: i128,
+        start: u64,
+        cliff: u64,
+        end: u64,
+    ) -> Result<u64, EscrowError> {
+        if start > cliff || cliff >= end {
+            return Err(EscrowError::InvalidSchedule);
+        }
+        let id = Self::create_stream(env.clone(), client, freelancer, token, amount, start, end)?;
+        let key = DataKey::StreamCliff(id);
+        env.storage().persistent().set(&key, &cliff);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
         Ok(id)
     }
 
@@ -5092,6 +5138,7 @@ impl Escrow {
             DataKey::Votes(id),
             DataKey::ChangeOrder(id),
             DataKey::Stream(id),
+            DataKey::StreamCliff(id),
             DataKey::Amendment(id),
             DataKey::AmendNonce(id),
             DataKey::AcceptanceRequired(id),

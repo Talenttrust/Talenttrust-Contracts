@@ -8899,6 +8899,15 @@ fn extend_escrow_ttl_keeps_remaining_side_entries_alive() {
         &1_000,
         &10_000,
     );
+    let cliff_stream_id = s.escrow.create_stream_with_cliff(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &1_000,
+        &4_000,
+        &10_000,
+    );
 
     s.env.ledger().set_sequence_number(QUIET);
 
@@ -8915,15 +8924,19 @@ fn extend_escrow_ttl_keeps_remaining_side_entries_alive() {
         assert!(persistent_ttl(&s, key) < PERSISTENT_TTL_THRESHOLD);
     }
     let stream_key = DataKey::Stream(stream_id);
+    let cliff_key = DataKey::StreamCliff(cliff_stream_id);
     assert!(persistent_ttl(&s, &stream_key) < PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &cliff_key) < PERSISTENT_TTL_THRESHOLD);
 
     s.escrow.extend_escrow_ttl(&id);
     s.escrow.extend_escrow_ttl(&stream_id);
+    s.escrow.extend_escrow_ttl(&cliff_stream_id);
 
     for key in &escrow_keys {
         assert_eq!(persistent_ttl(&s, key), PERSISTENT_TTL_EXTEND);
     }
     assert_eq!(persistent_ttl(&s, &stream_key), PERSISTENT_TTL_EXTEND);
+    assert_eq!(persistent_ttl(&s, &cliff_key), PERSISTENT_TTL_EXTEND);
 }
 
 #[test]
@@ -9143,6 +9156,129 @@ fn stream_vesting_boundaries_are_exact() {
             withdrawn: 0,
             stopped_at: None,
         }
+    );
+}
+
+#[test]
+fn stream_cliff_vests_from_start_at_the_cliff() {
+    let s = setup();
+    let amount = 100 * U;
+    let start = 10_000;
+    let cliff = 13_600;
+    let end = 17_200;
+    let id = s.escrow.create_stream_with_cliff(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &amount,
+        &start,
+        &cliff,
+        &end,
+    );
+    s.escrow.deposit_funds(&id, &amount);
+
+    at_time(&s.env, cliff - 1);
+    assert_eq!(s.escrow.vested(&id), 0);
+    assert_eq!(
+        s.escrow.try_withdraw_vested(&id),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+
+    at_time(&s.env, cliff);
+    assert_eq!(s.escrow.vested(&id), amount / 2);
+    assert_eq!(s.escrow.withdraw_vested(&id), amount / 2);
+}
+
+#[test]
+fn stream_cliff_stop_before_cliff_refunds_everything() {
+    let s = setup();
+    let amount = 100 * U;
+    let id = s.escrow.create_stream_with_cliff(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &amount,
+        &1_000,
+        &4_000,
+        &8_200,
+    );
+    s.escrow.deposit_funds(&id, &amount);
+
+    at_time(&s.env, 3_999);
+    s.escrow.stop_stream(&id);
+    assert_eq!(s.token.balance(&s.freelancer), 0);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U);
+    assert_eq!(s.escrow.get_contract(&id).refunded_amount, amount);
+}
+
+#[test]
+fn stream_cliff_dispute_cannot_pay_unvested_amount() {
+    let s = setup();
+    let amount = 100 * U;
+    let id = s.escrow.create_stream_with_cliff(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &amount,
+        &0,
+        &3_600,
+        &7_200,
+    );
+    s.escrow.deposit_funds(&id, &amount);
+
+    at_time(&s.env, 1_800);
+    open_dispute_bonded(&s, &id, &s.client);
+    s.escrow.resolve_dispute(&s.admin, &id, &10_000, &true);
+
+    assert_eq!(s.token.balance(&s.freelancer), 0);
+    assert_eq!(s.escrow.get_contract(&id).refunded_amount, amount);
+}
+
+#[test]
+fn stream_cliff_at_start_uses_linear_schedule() {
+    let s = setup();
+    let amount = 100 * U;
+    let id = s.escrow.create_stream_with_cliff(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &amount,
+        &2_000,
+        &2_000,
+        &5_600,
+    );
+
+    at_time(&s.env, 2_000);
+    assert_eq!(s.escrow.vested(&id), 0);
+    at_time(&s.env, 3_800);
+    assert_eq!(s.escrow.vested(&id), amount / 2);
+}
+
+#[test]
+fn stream_cliff_rejects_invalid_schedule() {
+    let s = setup();
+    let create = |start: u64, cliff: u64, end: u64| {
+        s.escrow.try_create_stream_with_cliff(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &(100 * U),
+            &start,
+            &cliff,
+            &end,
+        )
+    };
+    assert_eq!(
+        create(2_000, 1_999, 5_600),
+        Err(Ok(EscrowError::InvalidSchedule))
+    );
+    assert_eq!(
+        create(2_000, 5_600, 5_600),
+        Err(Ok(EscrowError::InvalidSchedule))
+    );
+    assert_eq!(
+        create(2_000, 2_000, 5_599),
+        Err(Ok(EscrowError::InvalidSchedule))
     );
 }
 
@@ -9840,7 +9976,8 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::AllowlistEnabled
         | DataKey::OpenCount(_)
         | DataKey::MaxOpenEscrows
-        | DataKey::Evidence(_) => {}
+        | DataKey::Evidence(_)
+        | DataKey::StreamCliff(_) => {}
     }
 }
 
@@ -9905,6 +10042,7 @@ fn golden_datakey_xdr_vectors() {
         ("DataKey::ClientPage", DataKey::ClientPage(acc.clone(), 0), "AAAAEAAAAAEAAAADAAAADwAAAApDbGllbnRQYWdlAAAAAAASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAAA"),
         ("DataKey::FreelancerPage", DataKey::FreelancerPage(acc, 0), "AAAAEAAAAAEAAAADAAAADwAAAA5GcmVlbGFuY2VyUGFnZQAAAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAA=="),
         ("DataKey::Stream", DataKey::Stream(1), "AAAAEAAAAAEAAAACAAAADwAAAAZTdHJlYW0AAAAAAAUAAAAAAAAAAQ=="),
+        ("DataKey::StreamCliff", DataKey::StreamCliff(1), "AAAAEAAAAAEAAAACAAAADwAAAAtTdHJlYW1DbGlmZgAAAAAFAAAAAAAAAAE="),
         ("DataKey::Amendment", DataKey::Amendment(1), "AAAAEAAAAAEAAAACAAAADwAAAAlBbWVuZG1lbnQAAAAAAAAFAAAAAAAAAAE="),
         ("DataKey::AmendNonce", DataKey::AmendNonce(1), "AAAAEAAAAAEAAAACAAAADwAAAApBbWVuZE5vbmNlAAAAAAAFAAAAAAAAAAE="),
     ];
@@ -11444,6 +11582,7 @@ fn compact_reclaims_side_entries_and_keeps_read_paths() {
         DataKey::Votes(id),
         DataKey::ChangeOrder(id),
         DataKey::Stream(id),
+        DataKey::StreamCliff(id),
         DataKey::Amendment(id),
         DataKey::AmendNonce(id),
         DataKey::MilestoneDue(id),
@@ -11516,9 +11655,9 @@ fn compact_reclaims_side_entries_and_keeps_read_paths() {
 }
 
 /// Opens a dispute on a funded stream (withdrawing the half vested so far when
-/// `withdraw_first` is set) and resolves it at `bps`. The split must cover only
-/// the balance still held by the escrow: previously withdrawn pay is never paid
-/// twice, refunded again, or lost.
+/// `withdraw_first` is set) and resolves it at `bps`. The split applies only to
+/// vested-but-unwithdrawn stream funds, without ever paying withdrawn funds
+/// twice.
 fn assert_stream_dispute_accounting(withdraw_first: bool, bps: u32) {
     let s = setup();
     let amount = 100 * U;
@@ -11545,14 +11684,16 @@ fn assert_stream_dispute_accounting(withdraw_first: bool, bps: u32) {
 
     s.escrow.resolve_dispute(&s.admin, &id, &bps, &true);
 
-    let to_freelancer = mul_bps(held, bps);
+    let distributable = (amount / 2 - withdrawn).max(0);
+    let to_freelancer = mul_bps(distributable, bps);
     let to_client = held - to_freelancer;
     assert_eq!(
         s.token.balance(&s.freelancer),
         freelancer_before + to_freelancer
     );
     // The opener's bond was minted for the dispute and returns to the opener,
-    // so the client ends with its share of the held balance plus that bond.
+    // so the client gets the unvested balance, its share of vested funds, and
+    // the returned bond.
     assert_eq!(
         s.token.balance(&s.client),
         client_before + to_client + dispute_bond(amount)
