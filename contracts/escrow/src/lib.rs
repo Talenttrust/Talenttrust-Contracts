@@ -2751,6 +2751,7 @@ impl Escrow {
         ) {
             return Err(EscrowError::InvalidStatus);
         }
+        let was_disputed = c.status == ContractStatus::Disputed;
         let held = c
             .funded_amount
             .checked_sub(c.released_amount)
@@ -2758,7 +2759,7 @@ impl Escrow {
         if already_cancelled && held <= 0 {
             return Err(EscrowError::InvalidStatus);
         }
-        let to_freelancer = if c.status == ContractStatus::Disputed {
+        let to_freelancer = if was_disputed {
             held / 2
         } else {
             let committed = submitted_backing(&env, &c)?.min(held);
@@ -2805,6 +2806,12 @@ impl Escrow {
             env.storage().persistent().remove(&bond_key);
             transfer_payout(&env, &c.token, &opener, bond)?;
             sub_liability(&env, &c.token, bond)?;
+        }
+        // Emergency exit bypasses normal dispute settlement, so clear the
+        // dispute-only persistent state explicitly.
+        if was_disputed {
+            env.storage().persistent().remove(&DataKey::DisputeOpenedAt(id));
+            env.storage().persistent().remove(&DataKey::Evidence(id));
         }
         #[cfg(any(test, debug_assertions))]
         assert_solvent(&env, &c.token);
