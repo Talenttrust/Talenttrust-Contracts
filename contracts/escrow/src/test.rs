@@ -14568,6 +14568,8 @@ fn indexer_schema_doc_lists_every_publish_topic() {
 }
 
         | DataKey::Evidence(_)
+        | DataKey::DisputeReason(_) => {}
+        | DataKey::Evidence(_)
         | DataKey::StreamExtension(_)
         | DataKey::StreamBaseline(_) => {}
 #[test]
@@ -16165,6 +16167,88 @@ fn payout_team_set_payout_blocked_when_team_split_exists() {
 }
 
 /// set_team_split must fail with InvalidSplitConfig when a payout address is set.
+#[test]
+fn dispute_reason_is_stored_emits_event_and_clears_on_settlement() {
+    let s = setup();
+    let id = funded_escrow(&s);
+    let reason = Symbol::new(&s.env, "non_delivery");
+
+    assert_eq!(s.escrow.get_dispute_reason(&id), None);
+
+    let bond = dispute_bond(s.escrow.get_contract(&id).total_amount);
+    s.token_admin.mint(&s.client, &bond);
+    s.escrow.open_dispute_with_reason(&id, &s.client, &reason);
+
+    assert_eq!(
+        last_escrow_event::<DisputeReasonEvent>(&s, "d_reason", id),
+        Some(DisputeReasonEvent {
+            opener: s.client.clone(),
+            reason: reason.clone(),
+        })
+    );
+    assert_eq!(
+        last_escrow_event::<DisputeEvent>(&s, "dispute", id),
+        Some(DisputeEvent {
+            by: s.client.clone(),
+            status: ContractStatus::Disputed,
+            bond,
+        })
+    );
+    assert_eq!(s.escrow.get_dispute_reason(&id), Some(reason));
+
+    // TTL is extended by `extend_escrow_ttl`.
+    let start = s.env.ledger().sequence();
+    s.env.ledger().set_sequence_number(QUIET);
+    assert!(persistent_ttl(&s, &DataKey::DisputeReason(id)) < PERSISTENT_TTL_THRESHOLD);
+    s.escrow.extend_escrow_ttl(&id);
+    assert!(persistent_ttl(&s, &DataKey::DisputeReason(id)) >= PERSISTENT_TTL_THRESHOLD);
+    s.env.ledger().set_sequence_number(start);
+
+    // Cleared on settlement.
+    resolve_refunding_bond(&s, &id, &5_000);
+    assert_eq!(s.escrow.get_dispute_reason(&id), None);
+    s.env.as_contract(&s.escrow.address, || {
+        assert!(!s.env.storage().persistent().has(&DataKey::DisputeReason(id)));
+    });
+}
+
+#[test]
+fn dispute_reason_plain_open_dispute_stores_no_reason() {
+    let s = setup();
+    let id = funded_escrow(&s);
+    open_dispute_bonded(&s, &id, &s.freelancer);
+
+    assert_eq!(
+        last_escrow_event::<DisputeReasonEvent>(&s, "d_reason", id),
+        None
+    );
+    assert_eq!(s.escrow.get_dispute_reason(&id), None);
+    s.env.as_contract(&s.escrow.address, || {
+        assert!(!s.env.storage().persistent().has(&DataKey::DisputeReason(id)));
+    });
+}
+
+#[test]
+fn dispute_reason_supports_freelancer_and_standard_codes() {
+    let s = setup();
+    let id = funded_escrow(&s);
+    let reason = Symbol::new(&s.env, "non_payment");
+
+    let bond = dispute_bond(s.escrow.get_contract(&id).total_amount);
+    s.token_admin.mint(&s.freelancer, &bond);
+    s.escrow
+        .open_dispute_with_reason(&id, &s.freelancer, &reason);
+
+    assert_eq!(
+        last_escrow_event::<DisputeReasonEvent>(&s, "d_reason", id),
+        Some(DisputeReasonEvent {
+            opener: s.freelancer.clone(),
+            reason: reason.clone(),
+        })
+    );
+    assert_eq!(s.escrow.get_dispute_reason(&id), Some(reason));
+}
+
 #[test]
 fn payout_team_set_team_split_blocked_when_payout_exists() {
     let s = setup();
