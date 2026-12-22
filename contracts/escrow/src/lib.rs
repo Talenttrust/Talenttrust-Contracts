@@ -422,6 +422,8 @@ pub struct ResolvedEvent {
     pub bond: i128,
 }
 
+/// `to` is the client of record (kept for backward compatibility); see
+/// `RefundEvent` for the per-recipient refund breakdown.
 /// `(1, "dsp_tmo", id)` — a dispute timed out and was split by
 /// `resolve_expired_dispute` instead of adjudicated.
 #[contracttype]
@@ -441,6 +443,14 @@ pub struct CancelEvent {
     pub refund: i128,
     pub to: Address,
     pub status: ContractStatus,
+}
+
+/// `(1, "refund", id)` — a refund transfer to a single recipient.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RefundEvent {
+    pub to: Address,
+    pub amount: i128,
 }
 
 //  `(1, "rep", id)` — the client rated the freelancer.
@@ -2717,6 +2727,12 @@ fn apply_deposit(
     Ok(())
 }
 
+        events::refund(env, c.id, &c.client, refund);
+    let mut payouts: Map<Address, i128> = Map::new(env);
+        payouts.set(funder.clone(), share);
+        remaining = remaining
+            .checked_sub(share)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
 //  Distributes `refund` pro-rata to funders by contribution. The rounding
 //  remainder goes to the largest funder so the sum distributed equals `refund`
 //  exactly (no dust is lost). Escrows without a funder record (funded before
@@ -2733,6 +2749,14 @@ fn change_order_plan(
         return Err(EscrowError::InvalidMilestones);
         transfer_payout(env, &c.token, &c.client, refund)?;
     }
+        let prev = payouts.get(to.clone()).unwrap_or(0);
+        payouts.set(to, prev.checked_add(remaining).ok_or(EscrowError::ArithmeticOverflow)?);
+    }
+    for (funder, amount) in payouts.iter() {
+        if amount > 0 {
+            transfer_checked(env, &c.token, &this, &funder, amount)?;
+            events::refund(env, c.id, &funder, amount);
+        }
     let added_total = checked_milestone_total(amounts)?;
     let new_total = c
         .total_amount
@@ -2779,9 +2803,11 @@ fn refund_impl(
     let funders: Map<Address, i128> = peek(env, &key).unwrap_or_else(|| Map::new(env));
     let total_funded = c.funded_amount;
     if funders.is_empty() || total_funded <= 0 {
+        events::refund(env, c.id, &c.client, refund);
         transfer_payout(env, &c.token, &c.client, refund)?;
         return Ok(());
     }
+    let mut payouts: Map<Address, i128> = Map::new(env);
     let mut remaining = refund;
     let mut largest: Option<Address> = None;
     let mut largest_amt: i128 = -1;
@@ -2791,12 +2817,11 @@ fn refund_impl(
             .checked_mul(refund)
             .ok_or(EscrowError::ArithmeticOverflow)?
             / total_funded;
-        if share > 0 {
+        payouts.set(funder.clone(), share);
+        remaining = remaining
+            .checked_sub(share)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
             transfer_payout(env, &c.token, &funder, share)?;
-            remaining = remaining
-                .checked_sub(share)
-                .ok_or(EscrowError::ArithmeticOverflow)?;
-        }
         if shrink {
             let kept = contribution
                 .checked_sub(share)
@@ -2810,6 +2835,15 @@ fn refund_impl(
     }
     if remaining > 0 {
         let to = largest.clone().unwrap_or_else(|| c.client.clone());
+        let prev = payouts.get(to.clone()).unwrap_or(0);
+        payouts.set(to.clone(), prev.checked_add(remaining).ok_or(EscrowError::ArithmeticOverflow)?);
+        let kept = left.get(to.clone()).unwrap_or(0);
+        left.set(to, kept.saturating_sub(remaining).max(0));
+    }
+    for (funder, amount) in payouts.iter() {
+        if amount > 0 {
+            transfer_checked(env, &c.token, &this, &funder, amount)?;
+            events::refund(env, c.id, &funder, amount);
         transfer_payout(env, &c.token, &to, remaining)?;
         if shrink {
             if let Some(funder) = largest.clone() {
@@ -7041,6 +7075,19 @@ mod events {
                 refund,
                 to: c.client.clone(),
                 status: c.status,
+            },
+        );
+    }
+
+    /// Emits `(EVENT_SCHEMA_V, "refund", id)` with a [`RefundEvent`] payload.
+    ///
+    /// Returns `()`; performs no storage reads and cannot fail.
+    pub fn refund(env: &Env, id: u64, to: &Address, amount: i128) {
+        env.events().publish(
+            escrow_topic(symbol_short!("refund"), id),
+            RefundEvent {
+                to: to.clone(),
+                amount,
             },
         );
     }

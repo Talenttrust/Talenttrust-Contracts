@@ -178,7 +178,8 @@ Core lifecycle events are versioned and structured: escrow events use topics
 | dispute | `(1, "dispute", id)` | `DisputeEvent { by, status, bond }` | `open_dispute` |
 | resolved | `(1, "resolved", id)` | `ResolvedEvent { to_freelancer, to_client, status, bond_recipient, bond }` | `resolve_dispute`, panel settlement, `resolve_expired_dispute` |
 | dsp_tmo | `(1, "dsp_tmo", id)` | `DisputeTimeoutEvent { opened_at, split_bps }` | `resolve_expired_dispute` only (emitted alongside `resolved`; never by `resolve_dispute` or panel settlement) |
-| cancel | `(1, "cancel", id)` | `CancelEvent { refund, to, status }` (`to` is the client; refunds go pro-rata to funders) | `cancel_contract` |
+| cancel | `(1, "cancel", id)` | `CancelEvent { refund, to, status }` (`to` is the client of record; see `refund` for per-recipient amounts) | `cancel_contract` |
+| refund | `(1, "refund", id)` | `RefundEvent { to, amount }` | each refund transfer in `refund_funders` / `refund_funders_shrink` (cancel, stop_stream, accept_settlement, resign, resolve paths, unfunded expiry/withdraw) |
 | rep | `(1, "rep", id)` | `ReputationEvent { freelancer, rating, completed_contracts, total_rating, weight }` | `issue_reputation` |
 | submit | `(1, "submit", id)` | `SubmitEvent { index, submitted_at }` | `submit_milestone` |
 | claim | `(1, "claim", id)` | `ClaimEvent { index, amount }` | `claim_milestone` |
