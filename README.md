@@ -53,7 +53,7 @@ Machine-readable details are in [deployments/testnet.json](deployments/testnet.j
 | `resolve_dispute(caller, id, freelancer_bps, bond_to_opener)` | admin or Resolver | Split the held balance; the freelancer share follows the team split (records dispute win/loss outcomes based on 5,000 bps threshold); the resolver cannot be the escrow's client or freelancer; the dispute bond is never part of the split — it returns to the opener when `bond_to_opener`, otherwise goes to the counterparty (panel settlements return it to the opener only if the split favours them) |
 | `set_panel(members, threshold)` | admin | Replace the arbiter panel (1 <= threshold <= len <= 7, unique members, else `InvalidPanel` (`31`)); emits `("panel",) -> (len, threshold)` |
 | `resolve_expired_dispute(id)` | anyone | Permissionless escape hatch for a stalled dispute: once `now >= opened_at + DISPUTE_TIMEOUT_SECS` (30 days from `open_dispute`) it settles the escrow 50/50 (5,000 bps to the freelancer, rounding remainder to the client) and returns the bond to its opener. `NotExpired` (`36`) before the deadline, `InvalidStatus` (`10`) when the escrow is not `Disputed`. Works while the escrow is frozen and while the contract is paused; emits the normal `resolved` event plus the `dsp_tmo` timeout marker and leaves the win/loss `Outcomes` counters unchanged |
-| `vote_resolution(member, id, freelancer_bps)` | panel member | Vote a split on a disputed escrow; re-votes replace earlier ones, parties cannot vote, only current members are tallied. When `threshold` members agree the escrow settles like `resolve_dispute` and one `("vote", id) -> (member, bps)` event per counted vote is emitted |
+| `vote_resolution(member, id, freelancer_bps)` | panel member | Vote a split on a disputed escrow; re-votes replace earlier ones, parties cannot vote, only current members are tallied. When `threshold` members agree the escrow settles like `resolve_dispute` and one `(1, "vote", id) -> PanelVoteTallyEvent { voter, freelancer_bps }` event per counted vote is emitted |
 | `propose_amendment(id, proposer, new_amounts) -> u32` | client or freelancer | Propose new amounts for the existing milestones (same count, released milestones unchanged else `MilestoneAlreadyReleased` (`12`)); returns the nonce. Emits `("amend_p", id) -> (proposer, nonce)` |
 | `accept_amendment(id, acceptor, nonce)` | the other party | Apply it (`SettlementMismatch` (`48`) for a missing/stale nonce): excess funding is refunded to the client, a larger total returns the escrow to `Created` until topped up. Emits `("amended", id) -> (old_total, new_total, refunded)` |
 | `get_amendment(id)` | - | Pending `Amendment { proposer, new_amounts, nonce }` |
@@ -176,6 +176,22 @@ Core lifecycle events are versioned and structured: escrow events use topics
 | deliver | `(1, "deliver", id)` | `DeliverEvent { index, delivery_hash }` | `deliver` |
 | bonus | `(1, "bonus", id)` | `BonusEvent { amount, cumulative }` | `pay_bonus` |
 | terms | `(1, "terms", id)` | `TermsEvent { terms_hash }` | `set_terms` |
+| chg_prop | `(1, "chg_prop", id)` | `ChangeOrderProposedEvent { added, added_total }` | `propose_change_order` |
+| chg_ord | `(1, "chg_ord", id)` | `ChangeOrderAcceptedEvent { added, added_total }` | `accept_change_order` |
+| chg_rej | `(1, "chg_rej", id)` | `ChangeOrderRejectedEvent { id }` | `reject_change_order` |
+| m_due | `(1, "m_due", id)` | `MilestoneDueEvent { dates }` | `set_milestone_due` |
+| reclaim | `(1, "reclaim", id)` | `MilestoneReclaimedEvent { index, refund }` | `reclaim_overdue` |
+| payout | `(1, "payout", id)` | `PayoutAddressEvent { previous, payout }` | `set_payout_address` |
+| team | `(1, "team", id)` | `TeamSplitEvent { payees }` | `set_team_split` |
+| seq | `(1, "seq", id)` | `SequentialEvent { sequential }` | `create_contract_sequential` |
+| frozen | `(1, "frozen", id)` | `FrozenEvent { reason }` | `freeze_escrow` |
+| unfrozen | `(1, "unfrozen", id)` | `UnfrozenEvent { id }` | `unfreeze_escrow` |
+| compact | `(1, "compact", id)` | `CompactedEvent { id }` | `compact_escrow` |
+| migrated | `(1, "migrated")` | `MigratedEvent { migrated }` | `migrate_escrows` (when at least one entry moves) |
+| rep_cli | `(1, "rep_cli", id)` | `ClientRatingEvent { client, rating }` | `rate_client` |
+| rep_void | `(1, "rep_void", id)` | `RatingVoidedEvent { freelancer, rating, reason }` | `void_rating` |
+| voted | `(1, "voted", id)` | `PanelVoteEvent { member, freelancer_bps }` | `vote_resolution` |
+| vote | `(1, "vote", id)` | `PanelVoteTallyEvent { voter, freelancer_bps }` | `vote_resolution`, one per counted vote on settlement |
 | adm_prop | `(1, "adm_prop")` | `AdminProposedEvent { current, new_admin }` | `propose_admin` |
 | adm_acc | `(1, "adm_acc")` | `AdminAcceptedEvent { old_admin, new_admin }` | `accept_admin` |
 | adm_cncl | `(1, "adm_cncl")` | `AdminCancelledEvent { pending }` | `cancel_admin_proposal` |
@@ -194,17 +210,16 @@ Core lifecycle events are versioned and structured: escrow events use topics
 | upgraded | `(1, "upgraded")` | `UpgradedEvent { wasm_hash, new_version }` | `execute_upgrade` |
 | sweep | `(1, "sweep")` | `SweepEvent { token, to, surplus }` | `sweep_surplus` |
 
-Feature-specific events keep their `(symbol, id)` topics, e.g.:
+Remaining feature-specific events keep their `(symbol,)` topics, e.g.:
 
 | Event | Topic | Data |
 | --- | --- | --- |
-| Panel vote recorded | `("voted", id)` | `(member, freelancer_bps)` |
 
 Bonus payments reuse the escrow's existing validation errors: a missing escrow `id`, an escrow in a disallowed state (`Disputed`, `Cancelled`, `Resolved`), a non-positive `amount`, an unauthorized caller (client auth required), and the pause gate all return the corresponding contract error.
 
 ### Reputation Governance & Audit Trail
 - Ratings are recorded per escrow as `RatingRecord { freelancer, rating, issued_at, voided }`.
-- Protocol admin can void fraudulent or collusive ratings via `void_rating(id, reason)`, which subtracts the rating and 1 contract from the freelancer's reputation and emits `("rep_void", id) -> (freelancer, rating, reason)`.
+- Protocol admin can void fraudulent or collusive ratings via `void_rating(id, reason)`, which subtracts the rating and 1 contract from the freelancer's reputation and emits `(1, "rep_void", id) -> RatingVoidedEvent { freelancer, rating, reason }`.
 - Voided escrows remain flagged so they cannot be re-rated (`ReputationAlreadyIssued`). Attempting to void twice returns `EscrowError::RatingAlreadyVoided (19)`.
 - Ratings issued before this audit trail upgrade have no `RatingRecord` and return `EscrowError::RatingNotFound (18)`.
 

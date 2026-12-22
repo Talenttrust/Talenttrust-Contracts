@@ -655,6 +655,128 @@ pub struct SweepEvent {
     pub surplus: i128,
 }
 
+/// `(1, "chg_prop", id)` — the client proposed a change order.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChangeOrderProposedEvent {
+    pub added: u32,
+    pub added_total: i128,
+}
+
+/// `(1, "chg_ord", id)` — the freelancer accepted the change order.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChangeOrderAcceptedEvent {
+    pub added: u32,
+    pub added_total: i128,
+}
+
+/// `(1, "chg_rej", id)` — the freelancer rejected the pending change order.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChangeOrderRejectedEvent {
+    pub id: u64,
+}
+
+/// `(1, "m_due", id)` — the client committed (or cleared) milestone due dates.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneDueEvent {
+    pub dates: Vec<u64>,
+}
+
+/// `(1, "reclaim", id)` — the client reclaimed an overdue milestone.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MilestoneReclaimedEvent {
+    pub index: u32,
+    pub refund: i128,
+}
+
+/// `(1, "payout", id)` — the freelancer redirected the payout address.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutAddressEvent {
+    /// Previous payee (the freelancer when nothing was set yet).
+    pub previous: Address,
+    pub payout: Address,
+}
+
+/// `(1, "team", id)` — the freelancer configured a team split.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TeamSplitEvent {
+    pub payees: u32,
+}
+
+/// `(1, "seq", id)` — a sequential escrow was created.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SequentialEvent {
+    pub sequential: bool,
+}
+
+/// `(1, "frozen", id)` — the admin froze the escrow.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FrozenEvent {
+    pub reason: Symbol,
+}
+
+/// `(1, "unfrozen", id)` — the admin unfroze the escrow.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnfrozenEvent {
+    pub id: u64,
+}
+
+/// `(1, "compact", id)` — a terminal escrow was compacted into a receipt.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompactedEvent {
+    pub id: u64,
+}
+
+/// `(1, "migrated")` — `migrate_escrows` moved legacy escrow entries.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MigratedEvent {
+    pub migrated: u32,
+}
+
+/// `(1, "rep_cli", id)` — the freelancer rated the client.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientRatingEvent {
+    pub client: Address,
+    pub rating: u32,
+}
+
+/// `(1, "rep_void", id)` — the admin voided a freelancer rating.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RatingVoidedEvent {
+    pub freelancer: Address,
+    pub rating: u32,
+    pub reason: Symbol,
+}
+
+/// `(1, "voted", id)` — one arbiter panel member recorded a split vote.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PanelVoteEvent {
+    pub member: Address,
+    pub freelancer_bps: u32,
+}
+
+/// `(1, "vote", id)` — a counted vote after the panel reached its threshold.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PanelVoteTallyEvent {
+    pub voter: Address,
+    pub freelancer_bps: u32,
+}
+
 /// A pending two-party mutual settlement proposal.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -822,6 +944,9 @@ enum DataKey {
     StreamCliff(u64),
     /// Unclaimed credit `(recipient, token)` for a payout whose transfer failed.
     Claimable(Address, Address),
+    /// Number of escrows the freelancer resigned from. Kept in its own key (not
+    /// in `Outcomes`) so existing `Outcomes` entries keep decoding.
+    Resignations(Address),
 }
 
 #[contract]
@@ -2781,8 +2906,7 @@ impl Escrow {
         env.storage()
             .persistent()
             .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
-        env.events()
-            .publish((symbol_short!("payout"), id), (old, payout));
+        events::payout(&env, id, old, payout);
         Ok(())
     }
 
@@ -2812,7 +2936,7 @@ impl Escrow {
         env.storage()
             .persistent()
             .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
-        env.events().publish((symbol_short!("frozen"), id), reason);
+        events::frozen(&env, id, reason);
         Ok(())
     }
 
@@ -2829,7 +2953,7 @@ impl Escrow {
             return Err(EscrowError::InvalidStatus);
         }
         env.storage().persistent().remove(&DataKey::Frozen(id));
-        env.events().publish((symbol_short!("unfrozen"), id), ());
+        events::unfrozen(&env, id);
         Ok(())
     }
 
@@ -3014,7 +3138,7 @@ impl Escrow {
         env.storage()
             .persistent()
             .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
-        env.events().publish((symbol_short!("seq"), id), true);
+        events::sequential(&env, id, true);
         Ok(id)
     }
 
@@ -3068,8 +3192,7 @@ impl Escrow {
         env.storage()
             .persistent()
             .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
-        env.events()
-            .publish((symbol_short!("team"), id), payees.len());
+        events::team(&env, id, len);
         Ok(())
     }
 
@@ -3896,8 +4019,7 @@ impl Escrow {
             .get(&key)
             .unwrap_or_else(|| Map::new(&env));
         votes.set(member.clone(), freelancer_bps);
-        env.events()
-            .publish((symbol_short!("voted"), id), (member.clone(), freelancer_bps));
+        events::panel_vote(&env, id, member.clone(), freelancer_bps);
         env.storage().persistent().set(&key, &votes);
         env.storage().persistent().extend_ttl(
             &key,
@@ -3930,8 +4052,7 @@ impl Escrow {
             env.storage().persistent().remove(&key);
             settle(&env, c, winning_bps, None, true)?;
             for (voter, bps) in counted.iter() {
-                env.events()
-                    .publish((symbol_short!("vote"), id), (voter, bps));
+                events::panel_vote_tally(&env, id, voter, bps);
             }
         }
         Ok(())
@@ -4088,8 +4209,7 @@ impl Escrow {
                 PERSISTENT_TTL_EXTEND,
             );
         }
-        env.events()
-            .publish((symbol_short!("chg_prop"), id), (added, added_total));
+        events::change_order_proposed(&env, id, added, added_total);
         Ok(())
     }
 
@@ -4193,8 +4313,7 @@ impl Escrow {
         if was_terminal {
             bump_open_escrows(&env, &c.client)?;
         }
-        env.events()
-            .publish((symbol_short!("chg_ord"), id), (added, added_total));
+        events::change_order_accepted(&env, id, added, added_total);
         Ok((added, added_total))
     }
 
@@ -4214,7 +4333,7 @@ impl Escrow {
         env.storage()
             .persistent()
             .remove(&DataKey::ChangeOrderDue(id));
-        env.events().publish((symbol_short!("chg_rej"), id), ());
+        events::change_order_rejected(&env, id);
         Ok(())
     }
 
@@ -4254,7 +4373,7 @@ impl Escrow {
         env.storage()
             .persistent()
             .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
-        env.events().publish((symbol_short!("m_due"), id), dates);
+        events::milestone_due(&env, id, dates);
         Ok(())
     }
 
@@ -4355,8 +4474,7 @@ impl Escrow {
         #[cfg(any(test, debug_assertions))]
         check_invariants(&c);
         save(&env, &c);
-        env.events()
-            .publish((symbol_short!("reclaim"), id), (index, refund));
+        events::milestone_reclaimed(&env, id, index, refund);
         Ok(())
     }
 
@@ -4645,6 +4763,9 @@ impl Escrow {
         env.storage().persistent().get(&DataKey::Settlement(id))
     }
 
+    /// from client cancellations (`was_resigned`), and increments the
+    /// freelancer's resignation counter (`get_resignations`). Emits
+    /// `("resign", id) -> refunded`.
     /// Freelancer resigns from a `Created` / `Funded` escrow. On a `Funded`
     /// stream escrow the vested-but-unwithdrawn pay is sent to the freelancer
     /// side first, the stream is stopped at the current timestamp, and only
@@ -4713,8 +4834,37 @@ impl Escrow {
         env.storage()
             .persistent()
             .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+
+        // Per-address resignation counter. It lives outside `Outcomes` so
+        // existing `Outcomes` entries stay decodable, and outside the per-escrow
+        // keys so it survives `compact_escrow`.
+        let count_key = DataKey::Resignations(c.freelancer.clone());
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&count_key)
+            .unwrap_or(0);
+        let count = count.checked_add(1).ok_or(EscrowError::ArithmeticOverflow)?;
+        env.storage().persistent().set(&count_key, &count);
+        env.storage().persistent().extend_ttl(
+            &count_key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND,
+        );
+
         env.events().publish((symbol_short!("resign"), id), refund);
         Ok(())
+    }
+
+    /// Number of escrows `freelancer` has resigned from so far (`0` if never).
+    ///
+    /// - **Storage reads:** `DataKey::Resignations(freelancer)` (persistent).
+    /// - **Errors:** None.
+    pub fn get_resignations(env: Env, freelancer: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Resignations(freelancer))
+            .unwrap_or(0)
     }
 
     /// Whether an escrow ended through freelancer resignation.
@@ -4913,8 +5063,7 @@ impl Escrow {
         env.storage()
             .persistent()
             .extend_ttl(&rated_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
-        env.events()
-            .publish((symbol_short!("rep_cli"), id), (c.client, rating));
+        events::client_rating(&env, id, c.client.clone(), rating);
         Ok(())
     }
 
@@ -4969,9 +5118,12 @@ impl Escrow {
             .persistent()
             .extend_ttl(&rating_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
 
-        env.events().publish(
-            (symbol_short!("rep_void"), id),
-            (record.freelancer, record.rating, reason),
+        events::rating_voided(
+            &env,
+            id,
+            record.freelancer.clone(),
+            record.rating,
+            reason,
         );
         Ok(())
     }
@@ -5017,8 +5169,7 @@ impl Escrow {
             }
         }
         if migrated > 0 {
-            env.events()
-                .publish((symbol_short!("migrated"),), migrated);
+            events::migrated(&env, migrated);
         }
         Ok(migrated)
     }
@@ -5082,14 +5233,16 @@ impl Escrow {
     }
 
     /// Permissionless keep-alive for an address's reputation entries
-    /// (freelancer, weighted, client and outcome records, bonus totals).
+    /// (freelancer, weighted, client and outcome records, bonus totals and the
+    /// resignation counter).
     pub fn extend_reputation_ttl(env: Env, freelancer: Address) {
         let keys = [
             DataKey::Reputation(freelancer.clone()),
             DataKey::WeightedRep(freelancer.clone()),
             DataKey::ClientReputation(freelancer.clone()),
             DataKey::Outcomes(freelancer.clone()),
-            DataKey::BonusTotal(freelancer),
+            DataKey::BonusTotal(freelancer.clone()),
+            DataKey::Resignations(freelancer),
         ];
         for key in keys.iter() {
             extend_if_present(&env, key);
@@ -5594,7 +5747,7 @@ impl Escrow {
             env.storage().persistent().remove(&DataKey::MilestonePaid(id, index));
             env.storage().persistent().remove(&DataKey::MilestoneReclaimed(id, index));
         }
-        env.events().publish((symbol_short!("compact"), id), id);
+        events::compacted(&env, id);
         Ok(())
     }
 
@@ -6296,6 +6449,150 @@ mod events {
                 token: token.clone(),
                 to: to.clone(),
                 surplus,
+            },
+        );
+    }
+
+    /// Emits `(1, "payout", id) -> PayoutAddressEvent { previous, payout }`.
+    pub fn payout(env: &Env, id: u64, previous: Address, payout: Address) {
+        env.events().publish(
+            escrow_topic(symbol_short!("payout"), id),
+            PayoutAddressEvent { previous, payout },
+        );
+    }
+
+    /// Emits `(1, "frozen", id) -> FrozenEvent { reason }`.
+    pub fn frozen(env: &Env, id: u64, reason: Symbol) {
+        env.events().publish(
+            escrow_topic(symbol_short!("frozen"), id),
+            FrozenEvent { reason },
+        );
+    }
+
+    /// Emits `(1, "unfrozen", id) -> UnfrozenEvent { id }`.
+    pub fn unfrozen(env: &Env, id: u64) {
+        env.events().publish(
+            escrow_topic(symbol_short!("unfrozen"), id),
+            UnfrozenEvent { id },
+        );
+    }
+
+    /// Emits `(1, "seq", id) -> SequentialEvent { sequential }`.
+    pub fn sequential(env: &Env, id: u64, sequential: bool) {
+        env.events().publish(
+            escrow_topic(symbol_short!("seq"), id),
+            SequentialEvent { sequential },
+        );
+    }
+
+    /// Emits `(1, "team", id) -> TeamSplitEvent { payees }`.
+    pub fn team(env: &Env, id: u64, payees: u32) {
+        env.events().publish(
+            escrow_topic(symbol_short!("team"), id),
+            TeamSplitEvent { payees },
+        );
+    }
+
+    /// Emits `(1, "voted", id) -> PanelVoteEvent { member, freelancer_bps }`.
+    pub fn panel_vote(env: &Env, id: u64, member: Address, freelancer_bps: u32) {
+        env.events().publish(
+            escrow_topic(symbol_short!("voted"), id),
+            PanelVoteEvent {
+                member,
+                freelancer_bps,
+            },
+        );
+    }
+
+    /// Emits `(1, "vote", id) -> PanelVoteTallyEvent { voter, freelancer_bps }`.
+    pub fn panel_vote_tally(env: &Env, id: u64, voter: Address, freelancer_bps: u32) {
+        env.events().publish(
+            escrow_topic(symbol_short!("vote"), id),
+            PanelVoteTallyEvent {
+                voter,
+                freelancer_bps,
+            },
+        );
+    }
+
+    /// Emits `(1, "chg_prop", id) -> ChangeOrderProposedEvent { added, added_total }`.
+    pub fn change_order_proposed(env: &Env, id: u64, added: u32, added_total: i128) {
+        env.events().publish(
+            escrow_topic(symbol_short!("chg_prop"), id),
+            ChangeOrderProposedEvent {
+                added,
+                added_total,
+            },
+        );
+    }
+
+    /// Emits `(1, "chg_ord", id) -> ChangeOrderAcceptedEvent { added, added_total }`.
+    pub fn change_order_accepted(env: &Env, id: u64, added: u32, added_total: i128) {
+        env.events().publish(
+            escrow_topic(symbol_short!("chg_ord"), id),
+            ChangeOrderAcceptedEvent {
+                added,
+                added_total,
+            },
+        );
+    }
+
+    /// Emits `(1, "chg_rej", id) -> ChangeOrderRejectedEvent { id }`.
+    pub fn change_order_rejected(env: &Env, id: u64) {
+        env.events().publish(
+            escrow_topic(symbol_short!("chg_rej"), id),
+            ChangeOrderRejectedEvent { id },
+        );
+    }
+
+    /// Emits `(1, "m_due", id) -> MilestoneDueEvent { dates }`.
+    pub fn milestone_due(env: &Env, id: u64, dates: Vec<u64>) {
+        env.events().publish(
+            escrow_topic(symbol_short!("m_due"), id),
+            MilestoneDueEvent { dates },
+        );
+    }
+
+    /// Emits `(1, "reclaim", id) -> MilestoneReclaimedEvent { index, refund }`.
+    pub fn milestone_reclaimed(env: &Env, id: u64, index: u32, refund: i128) {
+        env.events().publish(
+            escrow_topic(symbol_short!("reclaim"), id),
+            MilestoneReclaimedEvent { index, refund },
+        );
+    }
+
+    /// Emits `(1, "compact", id) -> CompactedEvent { id }`.
+    pub fn compacted(env: &Env, id: u64) {
+        env.events().publish(
+            escrow_topic(symbol_short!("compact"), id),
+            CompactedEvent { id },
+        );
+    }
+
+    /// Emits `(1, "migrated") -> MigratedEvent { migrated }` (global, no id).
+    pub fn migrated(env: &Env, migrated: u32) {
+        env.events().publish(
+            (EVENT_SCHEMA_V, symbol_short!("migrated")),
+            MigratedEvent { migrated },
+        );
+    }
+
+    /// Emits `(1, "rep_cli", id) -> ClientRatingEvent { client, rating }`.
+    pub fn client_rating(env: &Env, id: u64, client: Address, rating: u32) {
+        env.events().publish(
+            escrow_topic(symbol_short!("rep_cli"), id),
+            ClientRatingEvent { client, rating },
+        );
+    }
+
+    /// Emits `(1, "rep_void", id) -> RatingVoidedEvent { freelancer, rating, reason }`.
+    pub fn rating_voided(env: &Env, id: u64, freelancer: Address, rating: u32, reason: Symbol) {
+        env.events().publish(
+            escrow_topic(symbol_short!("rep_void"), id),
+            RatingVoidedEvent {
+                freelancer,
+                rating,
+                reason,
             },
         );
     }
