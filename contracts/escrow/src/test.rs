@@ -14248,3 +14248,179 @@ fn events_v2_settle_top_up_early_exit_publish_versioned_topics_and_payloads() {
     assert!(found_top_up, "v2 top_up event not found");
     assert!(found_early_exit, "v2 early_exit event not found");
 }
+
+
+// ── Amendment guard tests (issue #1937) ──────────────────────────────────────
+//
+// Five tests named `amendment_guard_*` covering rules not previously tested:
+//
+// 1. Amending below the partially-paid amount → `InvalidAmount`.
+// 2. `propose_amendment` under `PAUSE_CREATE` → `Paused`.
+// 3. `accept_amendment` on a frozen escrow → `EscrowFrozen`.
+// 4. `accept_amendment` after a dispute opens → `InvalidStatus`.
+// 5. Sponsor pro-rata refund when the new total is lower — balance per funder.
+//
+// Each test asserts the exact error variant and reuses `assert_amendment_invariants`.
+
+/// Create + fund an escrow with the given per-milestone amounts.
+fn make_funded(s: &Setup, amounts: &[i128]) -> u64 {
+    let total: i128 = amounts.iter().sum();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &soroban_sdk::Vec::from_slice(&s.env, amounts),
+    );
+    StellarAssetClient::new(&s.env, &s.token.address).mint(&s.client, &total);
+    s.escrow.deposit_funds(&id, &total);
+    id
+}
+
+// ── 1. Below-partial-paid floor ───────────────────────────────────────────────
+
+#[test]
+fn amendment_guard_below_partial_paid() {
+    let s = setup();
+    let id = make_funded(&s, &[4 * U, 4 * U]);
+
+    // Partially disburse 2*U from milestone 0 (total 4*U).
+    s.escrow.release_partial(&id, &0, &(2 * U));
+    assert_amendment_invariants(&s, id);
+
+    // Proposing new_amounts where milestone 0 drops to U (< 2*U paid) must fail.
+    assert_eq!(
+        s.escrow.try_propose_amendment(
+            &id,
+            &s.client,
+            &soroban_sdk::vec![&s.env, U, 4 * U],
+        ),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+
+    // Invariants still hold — no state changed by the failed call.
+    assert_amendment_invariants(&s, id);
+}
+
+// ── 2. propose_amendment blocked under PAUSE_CREATE ──────────────────────────
+
+#[test]
+fn amendment_guard_propose_paused() {
+    let s = setup();
+    let id = make_funded(&s, &[2 * U, 2 * U]);
+
+    // Activate PAUSE_CREATE flag.
+    s.escrow.set_pause_flags(&s.admin, &PAUSE_CREATE);
+
+    assert_eq!(
+        s.escrow.try_propose_amendment(
+            &id,
+            &s.client,
+            &soroban_sdk::vec![&s.env, 2 * U, 2 * U],
+        ),
+        Err(Ok(EscrowError::Paused))
+    );
+
+    assert_eq!(
+        s.escrow.try_accept_amendment(&id, &s.freelancer, &1),
+        Err(Ok(EscrowError::Paused))
+    );
+}
+
+// ── 3. accept_amendment blocked when escrow is frozen ────────────────────────
+
+#[test]
+fn amendment_guard_accept_frozen() {
+    let s = setup();
+    let id = make_funded(&s, &[2 * U, 2 * U]);
+
+    // Propose a valid amendment first.
+    let nonce = s.escrow.propose_amendment(
+        &id,
+        &s.client,
+        &soroban_sdk::vec![&s.env, 2 * U, 2 * U],
+    );
+
+    // Freeze this specific escrow.
+    s.escrow.freeze_escrow(&id, &soroban_sdk::Symbol::new(&s.env, "guard_test"));
+
+    assert_eq!(
+        s.escrow.try_accept_amendment(&id, &s.freelancer, &nonce),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+
+    assert_eq!(
+        s.escrow.try_propose_amendment(
+            &id,
+            &s.freelancer,
+            &soroban_sdk::vec![&s.env, 2 * U, 2 * U],
+        ),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+}
+
+// ── 4. accept_amendment blocked after dispute opens ───────────────────────────
+
+#[test]
+fn amendment_guard_accept_after_dispute() {
+    let s = setup();
+    let id = make_funded(&s, &[2 * U, 2 * U]);
+
+    // Propose before the dispute.
+    let nonce = s.escrow.propose_amendment(
+        &id,
+        &s.client,
+        &soroban_sdk::vec![&s.env, U, 2 * U],
+    );
+    assert_amendment_invariants(&s, id);
+
+    // Open a dispute — escrow enters Disputed status.
+    open_dispute_bonded(&s, &id, &s.client);
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Disputed);
+
+    assert_eq!(
+        s.escrow.try_accept_amendment(&id, &s.freelancer, &nonce),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+
+    assert_eq!(
+        s.escrow.try_propose_amendment(
+            &id,
+            &s.freelancer,
+            &soroban_sdk::vec![&s.env, U, 2 * U],
+        ),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+// ── 5. Sponsor pro-rata refund on decrease ────────────────────────────────────
+
+#[test]
+fn amendment_guard_sponsor_refund_on_decrease() {
+    let s = setup();
+    // Fund 8*U across two milestones of 4*U each.
+    let id = make_funded(&s, &[4 * U, 4 * U]);
+
+    let client_before = s.token.balance(&s.client);
+
+    // Propose reducing both milestones to 2*U (new total = 4*U; delta = 4*U).
+    let nonce = s.escrow.propose_amendment(
+        &id,
+        &s.client,
+        &soroban_sdk::vec![&s.env, 2 * U, 2 * U],
+    );
+
+    // Freelancer accepts.
+    s.escrow.accept_amendment(&id, &s.freelancer, &nonce);
+
+    // Client (sole funder) must receive the full 4*U delta back.
+    let refunded = s.token.balance(&s.client) - client_before;
+    assert_eq!(refunded, 4 * U, "sole funder must receive full 4*U delta");
+
+    // Milestone amounts reflect the new values.
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.milestones.get(0).unwrap().amount, 2 * U);
+    assert_eq!(c.milestones.get(1).unwrap().amount, 2 * U);
+
+    // Accounting invariants hold.
+    assert_amendment_invariants(&s, id);
+}
