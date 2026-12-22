@@ -9191,12 +9191,65 @@ fn vesting_math_is_overflow_safe() {
 
 fn assert_amendment_invariants(s: &Setup, id: u64) {
     let c = s.escrow.get_contract(&id);
+    let mut milestone_total = 0i128;
+    for (i, milestone) in c.milestones.iter().enumerate() {
+        let index = i as u32;
+        milestone_total += if is_reclaimed(&s.env, id, index) {
+            s.escrow.get_milestone_paid(&id, &index)
+        } else {
+            milestone.amount
+        };
+    }
+    assert_eq!(c.total_amount, milestone_total);
     assert!(c.funded_amount <= c.total_amount);
     assert_eq!(
         s.token.balance(&s.escrow.address),
         c.funded_amount - c.released_amount
     );
     check_invariants(&c);
+}
+
+#[test]
+fn amendment_reclaim_after_proposal_keeps_funded_status() {
+    let s = setup();
+    let id = due_fixture(&s);
+    s.escrow.deposit_funds(&id, &(300 * U));
+    let nonce = s
+        .escrow
+        .propose_amendment(&id, &s.client, &vec![&s.env, 100 * U, 200 * U]);
+
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+    assert_eq!(s.escrow.get_contract(&id).total_amount, 200 * U);
+    s.escrow.accept_amendment(&id, &s.freelancer, &nonce);
+
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Funded);
+    assert_eq!(c.total_amount, 200 * U);
+    assert_eq!(c.funded_amount, 200 * U);
+    assert_amendment_invariants(&s, id);
+}
+
+#[test]
+fn amendment_reclaim_changed_amount_rejected_after_proposal() {
+    let s = setup();
+    let id = due_fixture(&s);
+    s.escrow.deposit_funds(&id, &(300 * U));
+    let nonce = s
+        .escrow
+        .propose_amendment(&id, &s.client, &vec![&s.env, 110 * U, 200 * U]);
+
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+    assert_eq!(
+        s.escrow.try_accept_amendment(&id, &s.freelancer, &nonce),
+        Err(Ok(EscrowError::MilestoneAlreadyReleased))
+    );
+    assert_eq!(
+        s.escrow
+            .try_propose_amendment(&id, &s.client, &vec![&s.env, 110 * U, 200 * U]),
+        Err(Ok(EscrowError::MilestoneAlreadyReleased))
+    );
 }
 
 #[test]
