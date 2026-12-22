@@ -4246,6 +4246,98 @@ fn panel_settlement_records_outcomes_and_liability() {
     assert_eq!(s.escrow.get_outcomes(&s.client).disputes_lost, 1);
 }
 
+#[test]
+fn vote_resolution_settles_while_paused() {
+    let s = setup();
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    let m3 = Address::generate(&s.env);
+    s.escrow
+        .set_panel(&vec![&s.env, m1.clone(), m2.clone(), m3.clone()], &2);
+    let id = disputed_high_value_escrow(&s, PANEL_THRESHOLD_AMOUNT);
+
+    // A full pause must not block panel settlement: a paused contract could
+    // otherwise strand a high-value disputed escrow with no way to settle it.
+    s.escrow.set_paused(&s.admin, &true);
+    assert!(s.escrow.is_paused());
+
+    s.escrow.vote_resolution(&m1, &id, &4_000);
+    s.escrow.vote_resolution(&m2, &id, &4_000);
+
+    // Read the versioned resolved event right after the settling vote:
+    // `events().all()` only holds the latest invocation's events, so any later
+    // escrow or token call would wipe it.
+    let r: ResolvedEvent = last_escrow_event(&s, "resolved", id).unwrap();
+
+    // The second matching vote settled the escrow despite the pause.
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Resolved);
+    let to_freelancer = PANEL_THRESHOLD_AMOUNT * 4_000 / BPS_DENOMINATOR;
+    let to_client = PANEL_THRESHOLD_AMOUNT - to_freelancer;
+    // The client opened the dispute and the split favours the freelancer, so
+    // the bond returns to its opener (the client).
+    let bond = dispute_bond(PANEL_THRESHOLD_AMOUNT);
+    assert_eq!(s.token.balance(&s.freelancer), to_freelancer);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U + to_client + bond);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+
+    assert_eq!(
+        r,
+        ResolvedEvent {
+            to_freelancer,
+            to_client,
+            status: ContractStatus::Resolved,
+            bond_recipient: Some(s.client.clone()),
+            bond,
+        }
+    );
+}
+
+#[test]
+fn vote_resolution_settles_while_frozen() {
+    let s = setup();
+    let m1 = Address::generate(&s.env);
+    let m2 = Address::generate(&s.env);
+    let m3 = Address::generate(&s.env);
+    s.escrow
+        .set_panel(&vec![&s.env, m1.clone(), m2.clone(), m3.clone()], &2);
+    let id = disputed_high_value_escrow(&s, PANEL_THRESHOLD_AMOUNT);
+
+    // Freezing the escrow blocks party-initiated mutations but must not block
+    // panel settlement, mirroring `resolve_dispute`.
+    s.escrow.freeze_escrow(&id, &symbol_short!("hold"));
+    assert!(s.escrow.is_frozen(&id));
+
+    s.escrow.vote_resolution(&m1, &id, &6_000);
+    s.escrow.vote_resolution(&m2, &id, &6_000);
+
+    // Read the versioned resolved event right after the settling vote:
+    // `events().all()` only holds the latest invocation's events, so any later
+    // escrow or token call would wipe it.
+    let r: ResolvedEvent = last_escrow_event(&s, "resolved", id).unwrap();
+
+    // The second matching vote settled the frozen escrow.
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Resolved);
+    let to_freelancer = PANEL_THRESHOLD_AMOUNT * 6_000 / BPS_DENOMINATOR;
+    let to_client = PANEL_THRESHOLD_AMOUNT - to_freelancer;
+    // The client opened the dispute and the split favours the freelancer, so
+    // the bond is forfeited to the freelancer.
+    let bond = dispute_bond(PANEL_THRESHOLD_AMOUNT);
+    assert_eq!(s.token.balance(&s.freelancer), to_freelancer + bond);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U + to_client);
+    assert_eq!(s.escrow.get_liability(&s.token.address), 0);
+
+    assert_eq!(
+        r,
+        ResolvedEvent {
+            to_freelancer,
+            to_client,
+            status: ContractStatus::Resolved,
+            bond_recipient: Some(s.freelancer.clone()),
+            bond,
+        }
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Pauser and resolver roles
 // ---------------------------------------------------------------------------

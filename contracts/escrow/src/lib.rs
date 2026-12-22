@@ -3847,7 +3847,9 @@ impl Escrow {
     /// Parties to the escrow may not vote. Once `threshold` current members
     /// have voted for the same split, the escrow settles immediately, votes
     /// are cleared, and ("resolved", id) plus one ("vote", id) per counted
-    /// vote are emitted.
+    /// vote are emitted. Deliberately works while the contract is paused and
+    /// while the escrow is frozen, mirroring `resolve_dispute`: neither a pause
+    /// nor a freeze may strand a high-value disputed escrow.
     pub fn vote_resolution(
         env: Env,
         member: Address,
