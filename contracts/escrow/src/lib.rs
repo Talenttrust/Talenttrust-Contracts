@@ -2057,12 +2057,13 @@ impl Escrow {
     /// Current admin nominates `new_admin` as successor. Does not move control:
     /// the nominee must call `accept_admin` to complete the rotation.
     ///
-    /// Rejects nominating the current admin and overwrites any previous pending
+    /// Rejects nominating the current admin or the contract itself (which
+    /// could never call `accept_admin`) and overwrites any previous pending
     /// nomination. Intentionally callable while paused (key rotation is a
     /// recovery action).
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), EscrowError> {
         let current = require_admin(&env)?;
-        if new_admin == current {
+        if new_admin == current || new_admin == env.current_contract_address() {
             return Err(EscrowError::InvalidAdmin);
         }
         env.storage()
@@ -2401,8 +2402,11 @@ impl Escrow {
     /// Admin-only: sweeps untracked token surplus above aggregate liabilities.
     pub fn sweep_surplus(env: Env, token: Address, to: Address) -> Result<i128, EscrowError> {
         require_admin(&env)?;
-        let token_client = token::Client::new(&env, &token);
         let this = env.current_contract_address();
+        if to == this {
+            return Err(EscrowError::InvalidParties);
+        }
+        let token_client = token::Client::new(&env, &token);
         let balance = token_client.balance(&this);
         let liability = liability_of(&env, &token);
         let surplus = balance.checked_sub(liability).unwrap_or(0);

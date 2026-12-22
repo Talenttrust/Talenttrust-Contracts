@@ -1641,6 +1641,22 @@ fn test_sweep_surplus_and_direct_deposit() {
 }
 
 #[test]
+fn self_address_sweep_surplus_rejected() {
+    let s = setup();
+    // A bogus token address proves the self-address check runs before any
+    // balance is read: reading it would fail differently.
+    let bogus_token = Address::generate(&s.env);
+    assert_eq!(
+        s.escrow.try_sweep_surplus(&bogus_token, &s.escrow.address),
+        Err(Ok(EscrowError::InvalidParties))
+    );
+    assert_eq!(
+        s.escrow.try_sweep_surplus(&s.token.address, &s.escrow.address),
+        Err(Ok(EscrowError::InvalidParties))
+    );
+}
+
+#[test]
 fn liability_randomized_lifecycle() {
     let env = Env::default();
     env.mock_all_auths();
@@ -7150,6 +7166,16 @@ fn propose_rejects_self_and_non_admin() {
         },
     }]);
     assert!(escrow.try_propose_admin(&nominee).is_err());
+    assert_eq!(escrow.get_pending_admin(), None);
+}
+
+#[test]
+fn self_address_propose_admin_rejected() {
+    let (_env, escrow, _admin) = setup_admin();
+    assert_eq!(
+        escrow.try_propose_admin(&escrow.address),
+        Err(Ok(EscrowError::InvalidAdmin))
+    );
     assert_eq!(escrow.get_pending_admin(), None);
 }
 
