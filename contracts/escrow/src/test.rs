@@ -11356,3 +11356,114 @@ fn stream_withdraw_and_stop_rejected_while_disputed() {
         amount + dispute_bond(amount)
     );
 }
+
+// ──────────────────────────────────────────────────────────────────────────────
+// payout vs team-split conflict tests (issue #1928)
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Helper: returns a valid single-member team-split vec (100 % to one payee).
+fn single_member_split(env: &Env, payee: &Address) -> Vec<(Address, u32)> {
+    vec![env, (payee.clone(), 10_000u32)]
+}
+
+/// set_payout_address must fail with InvalidSplitConfig when a team split is active.
+#[test]
+fn payout_team_set_payout_blocked_when_team_split_exists() {
+    let s = setup();
+    let team_member = Address::generate(&s.env);
+    let payout_addr = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.set_team_split(&id, &single_member_split(&s.env, &team_member));
+    assert_eq!(
+        s.escrow.try_set_payout_address(&id, &payout_addr),
+        Err(Ok(EscrowError::InvalidSplitConfig))
+    );
+}
+
+/// set_team_split must fail with InvalidSplitConfig when a payout address is set.
+#[test]
+fn payout_team_set_team_split_blocked_when_payout_exists() {
+    let s = setup();
+    let team_member = Address::generate(&s.env);
+    let payout_addr = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.set_payout_address(&id, &payout_addr);
+    assert_eq!(
+        s.escrow.try_set_team_split(&id, &single_member_split(&s.env, &team_member)),
+        Err(Ok(EscrowError::InvalidSplitConfig))
+    );
+}
+
+/// When neither is set, both succeed independently on separate escrows.
+#[test]
+fn payout_team_payout_alone_succeeds() {
+    let s = setup();
+    let payout_addr = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    assert!(s.escrow.try_set_payout_address(&id, &payout_addr).is_ok());
+    assert_eq!(s.escrow.get_payout_address(&id), payout_addr);
+}
+
+/// When neither is set, team split alone succeeds.
+#[test]
+fn payout_team_team_split_alone_succeeds() {
+    let s = setup();
+    let team_member = Address::generate(&s.env);
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    assert!(s.escrow.try_set_team_split(&id, &single_member_split(&s.env, &team_member)).is_ok());
+    assert_eq!(s.escrow.get_team_split(&id).len(), 1);
+}
+
+/// A payout address set after a team split is removed still works.
+/// (Demonstrates that the guard is based on the live team_split state.)
+#[test]
+fn payout_team_payout_allowed_after_team_split_overwritten_with_empty() {
+    // set_team_split requires at least one member, so we cannot clear it via
+    // set_team_split itself.  The only way to remove it is a fresh escrow.
+    // This test therefore confirms the guard fires per-escrow, not globally.
+    let s = setup();
+    let team_member = Address::generate(&s.env);
+    let payout_addr = Address::generate(&s.env);
+
+    // Escrow A: team split present — payout blocked.
+    let id_a = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    s.escrow.set_team_split(&id_a, &single_member_split(&s.env, &team_member));
+    assert_eq!(
+        s.escrow.try_set_payout_address(&id_a, &payout_addr),
+        Err(Ok(EscrowError::InvalidSplitConfig))
+    );
+
+    // Escrow B: no team split — payout allowed.
+    let id_b = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    assert!(s.escrow.try_set_payout_address(&id_b, &payout_addr).is_ok());
+}

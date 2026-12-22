@@ -2386,6 +2386,13 @@ impl Escrow {
     /// Only callable while the escrow is `Created` or `Funded`; rejected with
     /// `InvalidStatus` while a dispute is open. `payout` must not be the
     /// contract address or the client (`InvalidParties`).
+    ///
+    /// **Incompatible with team splits.** When a team split has been configured
+    /// via `set_team_split`, the team-split addresses already define where
+    /// payouts go; a separate payout address would be silently ignored by
+    /// `pay_out_with_fee`. This call therefore returns `InvalidSplitConfig`
+    /// whenever a non-empty team split is active on the escrow, keeping the
+    /// on-chain state consistent with what `get_payout_address` reports.
     pub fn set_payout_address(env: Env, id: u64, payout: Address) -> Result<(), EscrowError> {
         // Redirecting payouts is a release-side action, so it follows the
         // release pause category.
@@ -2399,6 +2406,11 @@ impl Escrow {
         if payout == env.current_contract_address() || payout == c.client {
             return Err(EscrowError::InvalidParties);
         }
+        // A team split already dictates where payouts go; a payout address
+        // would never be used and would only mislead callers of get_payout_address.
+        if !team_split(&env, id).is_empty() {
+            return Err(EscrowError::InvalidSplitConfig);
+        }
         let old = payee(&env, &c);
         let key = DataKey::Payout(id);
         env.storage().persistent().set(&key, &payout);
@@ -2410,8 +2422,14 @@ impl Escrow {
         Ok(())
     }
 
-    /// Returns the payout address for `id`, falling back to the freelancer
-    /// when no dedicated payout address has been set.
+    /// Returns the effective payout address for `id`.
+    ///
+    /// When a team split is configured (`set_team_split`), payouts are
+    /// distributed across the split members; this function returns the
+    /// freelancer's own address in that case because there is no single
+    /// payout address. Use `get_team_split` to inspect the split members.
+    /// When no team split is set, returns the dedicated payout address set by
+    /// `set_payout_address`, or the freelancer's address if none was set.
     pub fn get_payout_address(env: Env, id: u64) -> Result<Address, EscrowError> {
         let c = load(&env, id)?;
         Ok(payee(&env, &c))
@@ -2615,6 +2633,12 @@ impl Escrow {
     /// Freelancer configures fixed basis-point shares for a team of up to five
     /// payees. Only while `Created` and before any deposit; shares must be
     /// non-zero, unique, exclude the client / contract and sum to 10,000 bps.
+    ///
+    /// **Incompatible with a dedicated payout address.** If the freelancer has
+    /// already called `set_payout_address` on this escrow, this call returns
+    /// `InvalidSplitConfig`. Remove the payout address (or create a fresh
+    /// escrow) before configuring a team split, so the two routing mechanisms
+    /// can never contradict each other.
     pub fn set_team_split(
         env: Env,
         id: u64,
@@ -2626,6 +2650,10 @@ impl Escrow {
         c.freelancer.require_auth();
         if c.status != ContractStatus::Created || c.funded_amount != 0 {
             return Err(EscrowError::InvalidStatus);
+        }
+        // A dedicated payout address conflicts with team-split routing; reject early.
+        if env.storage().persistent().has(&DataKey::Payout(id)) {
+            return Err(EscrowError::InvalidSplitConfig);
         }
         let len = payees.len();
         if len == 0 || len > 5 {
