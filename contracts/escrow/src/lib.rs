@@ -407,6 +407,17 @@ pub struct ResolvedEvent {
     pub bond: i128,
 }
 
+/// `(1, "dsp_tmo", id)` — a dispute timed out and was split by
+/// `resolve_expired_dispute` instead of adjudicated.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeTimeoutEvent {
+    /// Ledger timestamp at which the dispute was opened.
+    pub opened_at: u64,
+    /// Freelancer share of the held balance, in basis points.
+    pub split_bps: u32,
+}
+
 /// `(1, "cancel", id)` — the client cancelled; `refund` went back to the
 /// funders (the client, or pro-rata to sponsors, see `get_funders`).
 #[contracttype]
@@ -3938,7 +3949,8 @@ impl Escrow {
     /// paused, mirroring `resolve_dispute`: neither a freeze nor a pause may
     /// keep funds stranded past the timeout. No resolver adjudicated this split,
     /// so the `Outcomes` win/loss counters are left untouched.
-    /// Emits the normal `("resolved", id)` event.
+    /// Emits the normal `("resolved", id)` event plus the versioned timeout
+    /// marker `(EVENT_SCHEMA_V, "dsp_tmo", id)` with a [`DisputeTimeoutEvent`].
     pub fn resolve_expired_dispute(env: Env, id: u64) -> Result<(), EscrowError> {
         bump_instance(&env);
         let c = load(&env, id)?;
@@ -3956,7 +3968,9 @@ impl Escrow {
         if env.ledger().timestamp() < deadline {
             return Err(EscrowError::NotExpired);
         }
-        settle(&env, c, DISPUTE_TIMEOUT_SPLIT_BPS, Some(true), false)
+        settle(&env, c, DISPUTE_TIMEOUT_SPLIT_BPS, Some(true), false)?;
+        events::dispute_timeout(&env, id, opened_at, DISPUTE_TIMEOUT_SPLIT_BPS);
+        Ok(())
     }
 
     /// Client proposes extra milestones for an active (`Created` / `Funded`) or
@@ -4631,10 +4645,14 @@ impl Escrow {
         env.storage().persistent().get(&DataKey::Settlement(id))
     }
 
-    /// Freelancer resigns from a `Created` / `Funded` escrow: all unreleased
-    /// funds go back to the client (pro-rata to funders), already released
-    /// milestones stay paid, and the escrow is `Cancelled`. Recorded separately
-    /// from client cancellations (`was_resigned`). Emits `("resign", id) -> refunded`.
+    /// Freelancer resigns from a `Created` / `Funded` escrow. On a `Funded`
+    /// stream escrow the vested-but-unwithdrawn pay is sent to the freelancer
+    /// side first, the stream is stopped at the current timestamp, and only
+    /// the unvested remainder is refunded to the client. On other escrows all
+    /// unreleased funds go back to the client (pro-rata to funders). Already
+    /// released milestones stay paid and the escrow is `Cancelled`. Recorded
+    /// separately from client cancellations (`was_resigned`). Emits
+    /// `("resign", id) -> refunded`.
     pub fn resign(env: Env, id: u64) -> Result<(), EscrowError> {
         require_not_paused(&env, PAUSE_CANCEL)?;
         let mut c = load(&env, id)?;
@@ -4643,19 +4661,53 @@ impl Escrow {
         if !matches!(c.status, ContractStatus::Created | ContractStatus::Funded) {
             return Err(EscrowError::InvalidStatus);
         }
-        let refund = c
+        let mut stream = if c.status == ContractStatus::Funded {
+            load_stream(&env, id)
+        } else {
+            None
+        };
+        let held = c
             .funded_amount
             .checked_sub(c.released_amount)
             .ok_or(EscrowError::ArithmeticOverflow)?;
+        let to_freelancer = if let Some(stream) = stream.as_mut() {
+            stream.stopped_at = Some(env.ledger().timestamp());
+            stream_vested(&env, &c, stream)
+                .checked_sub(stream.withdrawn)
+                .ok_or(EscrowError::ArithmeticOverflow)?
+                .max(0)
+        } else {
+            0
+        };
+        let refund = held
+            .checked_sub(to_freelancer)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        pay_out(&env, &c, to_freelancer)?;
         refund_funders(&env, &c, refund)?;
+        c.released_amount = c
+            .released_amount
+            .checked_add(to_freelancer)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        if let Some(stream) = stream.as_mut() {
+            stream.withdrawn = stream
+                .withdrawn
+                .checked_add(to_freelancer)
+                .ok_or(EscrowError::ArithmeticOverflow)?;
+        }
         c.refunded_amount = refund;
         c.funded_amount = c.released_amount;
         transition(&mut c, ContractStatus::Cancelled)?;
         record_closed_at(&env, &c);
-        sub_liability(&env, &c.token, refund)?;
+        if stream.is_some() {
+            clear_settlement(&env, id);
+        }
+        sub_liability(&env, &c.token, held)?;
         #[cfg(any(test, debug_assertions))]
         assert_solvent(&env, &c.token);
         save(&env, &c);
+        if let Some(stream) = stream.as_ref() {
+            save_stream(&env, id, stream);
+        }
         let key = DataKey::Resigned(id);
         env.storage().persistent().set(&key, &true);
         env.storage()
@@ -5964,6 +6016,20 @@ mod events {
                 status: c.status,
                 bond_recipient,
                 bond,
+            },
+        );
+    }
+
+    /// Emits `(EVENT_SCHEMA_V, "dsp_tmo", id)` with a [`DisputeTimeoutEvent`]
+    /// payload.
+    ///
+    /// Returns `()`; performs no storage reads and cannot fail.
+    pub fn dispute_timeout(env: &Env, id: u64, opened_at: u64, split_bps: u32) {
+        env.events().publish(
+            escrow_topic(symbol_short!("dsp_tmo"), id),
+            DisputeTimeoutEvent {
+                opened_at,
+                split_bps,
             },
         );
     }

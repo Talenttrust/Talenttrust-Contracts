@@ -52,7 +52,7 @@ Machine-readable details are in [deployments/testnet.json](deployments/testnet.j
 | `open_dispute(id, caller)` | client or freelancer | Post a refundable bond of `max(DISPUTE_BOND_MIN, total * DISPUTE_BOND_BPS / 10_000)` (`DISPUTE_BOND_BPS = 200`, `DISPUTE_BOND_MIN = 0`) and freeze the escrow pending resolution (increments `disputes_opened`) |
 | `resolve_dispute(caller, id, freelancer_bps, bond_to_opener)` | admin or Resolver | Split the held balance; the freelancer share follows the team split (records dispute win/loss outcomes based on 5,000 bps threshold); the resolver cannot be the escrow's client or freelancer; the dispute bond is never part of the split — it returns to the opener when `bond_to_opener`, otherwise goes to the counterparty (panel settlements return it to the opener only if the split favours them) |
 | `set_panel(members, threshold)` | admin | Replace the arbiter panel (1 <= threshold <= len <= 7, unique members, else `InvalidPanel` (`31`)); emits `("panel",) -> (len, threshold)` |
-| `resolve_expired_dispute(id)` | anyone | Permissionless escape hatch for a stalled dispute: once `now >= opened_at + DISPUTE_TIMEOUT_SECS` (30 days from `open_dispute`) it settles the escrow 50/50 (5,000 bps to the freelancer, rounding remainder to the client) and returns the bond to its opener. `NotExpired` (`36`) before the deadline, `InvalidStatus` (`10`) when the escrow is not `Disputed`. Works while the escrow is frozen and while the contract is paused; emits the normal `resolved` event and leaves the win/loss `Outcomes` counters unchanged |
+| `resolve_expired_dispute(id)` | anyone | Permissionless escape hatch for a stalled dispute: once `now >= opened_at + DISPUTE_TIMEOUT_SECS` (30 days from `open_dispute`) it settles the escrow 50/50 (5,000 bps to the freelancer, rounding remainder to the client) and returns the bond to its opener. `NotExpired` (`36`) before the deadline, `InvalidStatus` (`10`) when the escrow is not `Disputed`. Works while the escrow is frozen and while the contract is paused; emits the normal `resolved` event plus the `dsp_tmo` timeout marker and leaves the win/loss `Outcomes` counters unchanged |
 | `vote_resolution(member, id, freelancer_bps)` | panel member | Vote a split on a disputed escrow; re-votes replace earlier ones, parties cannot vote, only current members are tallied. When `threshold` members agree the escrow settles like `resolve_dispute` and one `("vote", id) -> (member, bps)` event per counted vote is emitted |
 | `propose_amendment(id, proposer, new_amounts) -> u32` | client or freelancer | Propose new amounts for the existing milestones (same count, released milestones unchanged else `MilestoneAlreadyReleased` (`12`)); returns the nonce. Emits `("amend_p", id) -> (proposer, nonce)` |
 | `accept_amendment(id, acceptor, nonce)` | the other party | Apply it (`SettlementMismatch` (`48`) for a missing/stale nonce): excess funding is refunded to the client, a larger total returns the escrow to `Created` until topped up. Emits `("amended", id) -> (old_total, new_total, refunded)` |
@@ -67,7 +67,7 @@ Machine-readable details are in [deployments/testnet.json](deployments/testnet.j
 | `propose_settlement(id, proposer, freelancer_amount)` / `withdraw_settlement(id, proposer)` | client or freelancer | Propose (or withdraw, including after expiry) a split of the held balance (`0..=funded-released`, else `InvalidAmount`) on a `Created`/`Funded`/`Disputed` escrow; proposals expire after `SETTLEMENT_VALID_SECS` (7 days), any later deposit or release invalidates them, and re-proposing replaces any earlier (including expired) proposal. Emits `("settle_p", id) -> (proposer, freelancer_amount)` |
 | `accept_settlement(id, acceptor, freelancer_amount)` | the other party | Accept by echoing the amount (`SettlementMismatch` (`48`) on self-accept, missing proposal, different amount, or after `created_at + SETTLEMENT_VALID_SECS`); pays both sides, returns any dispute bond and closes the escrow as `Resolved` without the admin. Emits `("settled", id) -> (to_freelancer, to_client)` |
 | `get_settlement(id)` | - | Pending `SettlementProposal { proposer, freelancer_amount, created_at }` (still returns expired records; check `now <= created_at + SETTLEMENT_VALID_SECS`) |
-| `resign(id)` | freelancer | Resign from a `Created`/`Funded` escrow: unreleased funds return to the client (released milestones stay paid), escrow `Cancelled`; emits `("resign", id) -> refunded` |
+| `resign(id)` | freelancer | Resign from a `Created`/`Funded` escrow: on a `Funded` stream, vested-but-unwithdrawn pay goes to the freelancer first, the stream is stopped (`stopped_at` set), and only the unvested remainder returns to the client; otherwise all unreleased funds return to the client (released milestones stay paid). Escrow `Cancelled`; emits `("resign", id) -> refunded` |
 | `was_resigned(id)` | - | Whether the escrow ended by freelancer resignation (vs client cancellation) |
 | `issue_reputation(id, rating)` | client | Rate a completed or resolved job (1-5), once |
 | `rate_client(id, rating)` | freelancer | Rate the client of a completed or resolved job (1-5), once, when `released_amount >= MIN_REPUTATION_VALUE` (`BelowReputationThreshold` (`30`) otherwise); emits `("rep_cli", id) -> (client, rating)` |
@@ -166,6 +166,7 @@ Core lifecycle events are versioned and structured: escrow events use topics
 | complete | `(1, "complete", id)` | `CompletedEvent { released_amount }` | exactly once, when the last milestone is released (single, batch or partial release) |
 | dispute | `(1, "dispute", id)` | `DisputeEvent { by, status, bond }` | `open_dispute` |
 | resolved | `(1, "resolved", id)` | `ResolvedEvent { to_freelancer, to_client, status, bond_recipient, bond }` | `resolve_dispute`, panel settlement, `resolve_expired_dispute` |
+| dsp_tmo | `(1, "dsp_tmo", id)` | `DisputeTimeoutEvent { opened_at, split_bps }` | `resolve_expired_dispute` only (emitted alongside `resolved`; never by `resolve_dispute` or panel settlement) |
 | cancel | `(1, "cancel", id)` | `CancelEvent { refund, to, status }` (`to` is the client; refunds go pro-rata to funders) | `cancel_contract` |
 | rep | `(1, "rep", id)` | `ReputationEvent { freelancer, rating, completed_contracts, total_rating, weight }` | `issue_reputation` |
 | submit | `(1, "submit", id)` | `SubmitEvent { index, submitted_at }` | `submit_milestone` |
@@ -231,6 +232,9 @@ Implemented behaviour (covered by the stream dispute tests):
 - `withdraw_vested` and `stop_stream` return `InvalidStatus` while the escrow is
   `Disputed` (and after it is terminal): a disputed stream is settled only
   through the dispute path.
+- Freelancer `resign` on a `Funded` stream pays `stream_vested - withdrawn` to
+  the freelancer side with `pay_out`, refunds only the unvested remainder to the
+  funders, sets `stopped_at` (freezing the schedule), and cancels the escrow.
 - Stream escrows reject change orders: `propose_change_order` and
   `accept_change_order` both return `InvalidStatus`, leaving milestones, totals,
   status, funded/released balances and the stream schedule untouched.
