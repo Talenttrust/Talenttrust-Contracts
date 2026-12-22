@@ -488,6 +488,14 @@ pub struct EvidenceEvent {
     pub submitted_at: u64,
 }
 
+/// `(1, "d_reason", id)` — a party opened a dispute with a reason code.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeReasonEvent {
+    pub opener: Address,
+    pub reason: Symbol,
+}
+
 /// A pending two-party mutual settlement proposal.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -644,6 +652,8 @@ enum DataKey {
     MaxOpenEscrows,
     /// Dispute evidence `(submitter, hash, submitted_at)` in submission order.
     Evidence(u64),
+    /// Optional reason code recorded when a dispute was opened via `open_dispute_with_reason`.
+    DisputeReason(u64),
 }
 
 #[contract]
@@ -1678,10 +1688,13 @@ fn settle(
         bond_recipient = Some(recipient);
     }
 
-    // The dispute is over: drop its open timestamp and evidence alongside the bond.
+    // The dispute is over: drop its open timestamp, reason, and evidence alongside the bond.
     env.storage()
         .persistent()
         .remove(&DataKey::DisputeOpenedAt(c.id));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::DisputeReason(c.id));
     env.storage().persistent().remove(&DataKey::Evidence(c.id));
 
     // Record dispute outcomes for both parties unless this is the timeout exit,
@@ -1691,6 +1704,90 @@ fn settle(
     }
 
     events::resolved(env, &c, to_freelancer, to_client, bond_recipient, bond);
+    Ok(())
+}
+
+/// Shared implementation for `open_dispute` and `open_dispute_with_reason`.
+fn open_dispute_inner(
+    env: &Env,
+    id: u64,
+    caller: Address,
+    reason: Option<Symbol>,
+) -> Result<(), EscrowError> {
+    require_not_paused(env, PAUSE_DISPUTE)?;
+    let mut c = load(env, id)?;
+    require_not_frozen(env, id)?;
+    caller.require_auth();
+    if caller != c.client && caller != c.freelancer {
+        return Err(EscrowError::Unauthorized);
+    }
+    if !matches!(c.status, ContractStatus::Created | ContractStatus::Funded) {
+        return Err(EscrowError::InvalidStatus);
+    }
+    // Reject disputes on escrows that have no held funds: there is nothing
+    // to resolve and a dispute would block expire_unfunded / cancel_contract.
+    let held = c.funded_amount.saturating_sub(c.released_amount);
+    if held <= 0 {
+        return Err(EscrowError::InsufficientFunds);
+    }
+    // The opener posts a refundable bond before the status changes.
+    let bond = dispute_bond(c.total_amount);
+    transfer_checked(env, &c.token, &caller, &env.current_contract_address(), bond)?;
+    let bond_key = DataKey::DisputeBond(id);
+    env.storage()
+        .persistent()
+        .set(&bond_key, &(caller.clone(), bond));
+    env.storage()
+        .persistent()
+        .extend_ttl(&bond_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+    // Record when the dispute clock started, so `resolve_expired_dispute`
+    // can release the funds if no resolver ever acts.
+    let opened_key = DataKey::DisputeOpenedAt(id);
+    env.storage()
+        .persistent()
+        .set(&opened_key, &env.ledger().timestamp());
+    env.storage().persistent().extend_ttl(
+        &opened_key,
+        PERSISTENT_TTL_THRESHOLD,
+        PERSISTENT_TTL_EXTEND,
+    );
+    if let Some(ref r) = reason {
+        let reason_key = DataKey::DisputeReason(id);
+        env.storage().persistent().set(&reason_key, r);
+        env.storage().persistent().extend_ttl(
+            &reason_key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND,
+        );
+    }
+    add_liability(env, &c.token, bond)?;
+    transition(&mut c, ContractStatus::Disputed)?;
+    save(env, &c);
+
+    // Increment disputes_opened for the caller using checked arithmetic
+    let outcome_key = DataKey::Outcomes(caller.clone());
+    let mut caller_outcomes: Outcomes = env
+        .storage()
+        .persistent()
+        .get(&outcome_key)
+        .unwrap_or_default();
+    caller_outcomes.disputes_opened = caller_outcomes
+        .disputes_opened
+        .checked_add(1)
+        .ok_or(EscrowError::ArithmeticOverflow)?;
+    env.storage()
+        .persistent()
+        .set(&outcome_key, &caller_outcomes);
+    env.storage().persistent().extend_ttl(
+        &outcome_key,
+        PERSISTENT_TTL_THRESHOLD,
+        PERSISTENT_TTL_EXTEND,
+    );
+
+    events::dispute(env, &c, &caller, bond);
+    if let Some(ref r) = reason {
+        events::dispute_reason(env, id, &caller, r);
+    }
     Ok(())
 }
 
@@ -3233,69 +3330,22 @@ impl Escrow {
 
     /// Either party may raise a dispute, freezing releases until the admin resolves it.
     pub fn open_dispute(env: Env, id: u64, caller: Address) -> Result<(), EscrowError> {
-        require_not_paused(&env, PAUSE_DISPUTE)?;
-        let mut c = load(&env, id)?;
-        require_not_frozen(&env, id)?;
-        caller.require_auth();
-        if caller != c.client && caller != c.freelancer {
-            return Err(EscrowError::Unauthorized);
-        }
-        if !matches!(c.status, ContractStatus::Created | ContractStatus::Funded) {
-            return Err(EscrowError::InvalidStatus);
-        }
-        // Reject disputes on escrows that have no held funds: there is nothing
-        // to resolve and a dispute would block expire_unfunded / cancel_contract.
-        let held = c.funded_amount.saturating_sub(c.released_amount);
-        if held <= 0 {
-            return Err(EscrowError::InsufficientFunds);
-        }
-        // The opener posts a refundable bond before the status changes.
-        let bond = dispute_bond(c.total_amount);
-        transfer_checked(&env, &c.token, &caller, &env.current_contract_address(), bond)?;
-        let bond_key = DataKey::DisputeBond(id);
-        env.storage()
-            .persistent()
-            .set(&bond_key, &(caller.clone(), bond));
-        env.storage()
-            .persistent()
-            .extend_ttl(&bond_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
-        // Record when the dispute clock started, so `resolve_expired_dispute`
-        // can release the funds if no resolver ever acts.
-        let opened_key = DataKey::DisputeOpenedAt(id);
-        env.storage()
-            .persistent()
-            .set(&opened_key, &env.ledger().timestamp());
-        env.storage().persistent().extend_ttl(
-            &opened_key,
-            PERSISTENT_TTL_THRESHOLD,
-            PERSISTENT_TTL_EXTEND,
-        );
-        add_liability(&env, &c.token, bond)?;
-        transition(&mut c, ContractStatus::Disputed)?;
-        save(&env, &c);
+        open_dispute_inner(&env, id, caller, None)
+    }
 
-        // Increment disputes_opened for the caller using checked arithmetic
-        let outcome_key = DataKey::Outcomes(caller.clone());
-        let mut caller_outcomes: Outcomes = env
-            .storage()
-            .persistent()
-            .get(&outcome_key)
-            .unwrap_or_default();
-        caller_outcomes.disputes_opened = caller_outcomes
-            .disputes_opened
-            .checked_add(1)
-            .ok_or(EscrowError::ArithmeticOverflow)?;
-        env.storage()
-            .persistent()
-            .set(&outcome_key, &caller_outcomes);
-        env.storage().persistent().extend_ttl(
-            &outcome_key,
-            PERSISTENT_TTL_THRESHOLD,
-            PERSISTENT_TTL_EXTEND,
-        );
-
-        events::dispute(&env, &c, &caller, bond);
-        Ok(())
+    /// Either party may raise a dispute with a reason code (e.g. `non_delivery`,
+    /// `quality`, `scope`, `non_payment`), freezing releases until resolved.
+    ///
+    /// Records `reason` under `DataKey::DisputeReason(id)` and emits
+    /// `(1, "d_reason", id) -> DisputeReasonEvent` in addition to the standard
+    /// `(1, "dispute", id) -> DisputeEvent`.
+    pub fn open_dispute_with_reason(
+        env: Env,
+        id: u64,
+        caller: Address,
+        reason: Symbol,
+    ) -> Result<(), EscrowError> {
+        open_dispute_inner(&env, id, caller, Some(reason))
     }
 
     /// Resolves a dispute (caller must be the admin or hold the `Resolver` role and
@@ -4404,6 +4454,7 @@ impl Escrow {
             DataKey::DisputeBond(id),
             DataKey::Settlement(id),
             DataKey::DisputeOpenedAt(id),
+            DataKey::DisputeReason(id),
             DataKey::MilestoneDue(id),
             DataKey::Evidence(id),
             DataKey::ReviewWindow(id),
@@ -4889,6 +4940,7 @@ impl Escrow {
             DataKey::AmendNonce(id),
             DataKey::MilestoneDue(id),
             DataKey::DisputeOpenedAt(id),
+            DataKey::DisputeReason(id),
             DataKey::Evidence(id),
         ];
         for key in side_keys.iter() {
@@ -5151,6 +5203,11 @@ impl Escrow {
         env.storage().persistent().get(&DataKey::DisputeBond(id))
     }
 
+    /// Returns the reason code recorded when the current dispute was opened, if any.
+    pub fn get_dispute_reason(env: Env, id: u64) -> Option<Symbol> {
+        env.storage().persistent().get(&DataKey::DisputeReason(id))
+    }
+
     /// Returns the aggregate `Reputation` accrued by `client` from freelancer ratings,
     /// defaulting to zeroed fields if none is recorded.
     ///
@@ -5295,6 +5352,19 @@ mod events {
                 by: by.clone(),
                 status: c.status,
                 bond,
+            },
+        );
+    }
+
+    /// Emits `(EVENT_SCHEMA_V, "d_reason", id)` with a [`DisputeReasonEvent`] payload.
+    ///
+    /// Returns `()`; performs no storage reads and cannot fail.
+    pub fn dispute_reason(env: &Env, id: u64, opener: &Address, reason: &Symbol) {
+        env.events().publish(
+            escrow_topic(symbol_short!("d_reason"), id),
+            DisputeReasonEvent {
+                opener: opener.clone(),
+                reason: reason.clone(),
             },
         );
     }
