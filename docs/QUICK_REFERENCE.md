@@ -1,119 +1,51 @@
 # Time Management Quick Reference
 
-## The Rule
+## Ledger Timestamp Access
 
-**Always use `now_seconds(env)` for time operations. Never call `env.ledger().timestamp()` directly.**
-
-## Import
+The escrow contract reads the current ledger timestamp directly from the Soroban environment:
 
 ```rust
-use crate::utils::now_seconds;
+let now: u64 = env.ledger().timestamp();
 ```
 
-## Common Patterns
+Timestamps are Unix timestamps in seconds provided by Stellar network validators.
 
-### Check if expired
+## Time-Based Constants (`contracts/escrow/src/lib.rs`)
+
+| Constant | Value | Description |
+| --- | --- | --- |
+| `FUNDING_WINDOW_SECS` | `14 * 86_400` (14 days) | Funding window after escrow creation; afterwards an unfunded escrow in `Created` can no longer be funded and may be expired by anyone. |
+| `DISPUTE_TIMEOUT_SECS` | `2_592_000` (30 days) | Maximum time a `Disputed` escrow may stay unresolved before anyone can settle it via `resolve_expired_dispute`. |
+| `SETTLEMENT_VALID_SECS` | `7 * 86_400` (7 days) | Validity window for a mutual settlement proposal; after `created_at + SETTLEMENT_VALID_SECS`, `accept_settlement` returns `SettlementMismatch`. |
+| `MIN_REVIEW_WINDOW_SECS` | `3_600` (1 hour) | Minimum allowed review window after a milestone submission. |
+| `DEFAULT_REVIEW_WINDOW_SECS` | `7 * 86_400` (7 days) | Default review window used by `create_contract`, `create_contract_sequential`, and `create_and_fund`. |
+| `MAX_REVIEW_WINDOW_SECS` | `30 * 86_400` (30 days) | Maximum allowed review window after a milestone submission. |
+
+Additional time-lock constants in `contracts/escrow/src/lib.rs`:
+
+- `UPGRADE_DELAY_SECS`: `172_800` (48 hours) — delay before executing a scheduled WASM upgrade.
+- `PARAM_DELAY_SECS`: `172_800` (48 hours) — delay before executing a scheduled governance parameter change.
+- `EMERGENCY_EXIT_DELAY_SECS`: `30 * 86_400` (30 days) — minimum continuous pause before either party can force an emergency exit.
+
+## Testing with Ledger Time
+
+In unit tests (`contracts/escrow/src/test.rs`), control ledger time explicitly via `soroban_sdk::testutils::Ledger`:
+
 ```rust
-pub fn is_expired(env: &Env, deadline: u64) -> bool {
-    now_seconds(env) > deadline
-}
-```
+use soroban_sdk::testutils::Ledger;
 
-### Schedule future event
-```rust
-pub fn schedule(env: &Env, duration: u64) -> u64 {
-    now_seconds(env) + duration
-}
-```
-
-### Check time window
-```rust
-pub fn within_window(env: &Env, deadline: u64) -> bool {
-    now_seconds(env) <= deadline
-}
-```
-
-## Testing
-
-### Set time
-```rust
-use soroban_sdk::testutils::{Ledger, LedgerInfo};
-
-env.ledger().set(LedgerInfo {
-    timestamp: 1_000_000,
-    protocol_version: 20,
-    sequence_number: 10,
-    network_id: Default::default(),
-    base_reserve: 10,
-    min_temp_entry_ttl: 10,
-    min_persistent_entry_ttl: 10,
-    max_entry_ttl: 3110400,
+env.ledger().with_mut(|li| {
+    li.timestamp = 1_000_000;
 });
-```
 
-### Advance time
-```rust
-// Set new time
-env.ledger().set(LedgerInfo {
-    timestamp: 2_000_000,  // Advanced time
-    // ... other fields
+// Advance time by a constant duration
+env.ledger().with_mut(|li| {
+    li.timestamp += DEFAULT_REVIEW_WINDOW_SECS;
 });
-```
-
-## Time Constants
-
-```rust
-const MINUTE: u64 = 60;
-const HOUR: u64 = 3_600;
-const DAY: u64 = 86_400;
-const WEEK: u64 = 604_800;
-```
-
-## Example Test
-
-```rust
-#[test]
-fn test_expiration() {
-    let env = Env::default();
-    let contract_id = env.register(Escrow, ());
-    let client = EscrowClient::new(&env, &contract_id);
-
-    // Set time
-    env.ledger().set(LedgerInfo {
-        timestamp: 1_000_000,
-        protocol_version: 20,
-        sequence_number: 10,
-        network_id: Default::default(),
-        base_reserve: 10,
-        min_temp_entry_ttl: 10,
-        min_persistent_entry_ttl: 10,
-        max_entry_ttl: 3110400,
-    });
-
-    // Test logic
-    let deadline = 1_500_000;
-    assert!(!client.is_milestone_expired(&deadline));
-    
-    // Advance time
-    env.ledger().set(LedgerInfo {
-        timestamp: 1_600_000,
-        protocol_version: 20,
-        sequence_number: 11,
-        network_id: Default::default(),
-        base_reserve: 10,
-        min_temp_entry_ttl: 10,
-        min_persistent_entry_ttl: 10,
-        max_entry_ttl: 3110400,
-    });
-    
-    assert!(client.is_milestone_expired(&deadline));
-}
 ```
 
 ## Verification Checklist
 
-- [ ] Imported `now_seconds` from `crate::utils`
-- [ ] No direct `env.ledger().timestamp()` calls in contract code
-- [ ] Tests set explicit ledger time
-- [ ] Tests don't rely on real-world time
-- [ ] Time-based logic is documented
+- [ ] Use `env.ledger().timestamp()` directly for on-chain time checks
+- [ ] Use checked arithmetic (`checked_add`, etc.) when computing deadlines
+- [ ] Set and advance ledger timestamps explicitly in tests

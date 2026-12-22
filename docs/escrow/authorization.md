@@ -173,3 +173,37 @@ The MockAuth tests in `contracts/escrow/src/test.rs` verify the signer column ra
 | Protocol fee rules | `docs/escrow/protocol-fees.md` |
 | Storage and TTL model | `docs/escrow/state-persistence.md`, `docs/escrow/storage-ttl.md` |
 | Security analysis | `docs/escrow/SECURITY.md` |
+
+
+## Party address handover
+
+`propose_party_change(id, current, new_address)` requires the current client's or
+freelancer's signature. The nominee alone signs `accept_party_change(id)`; the
+proposing party alone may sign `cancel_party_change(id, current)`. Read the pending
+`PartyChange { current, new_address }` with `get_pending_party_change(id)`.
+This requires access to the old key for nomination; it cannot recover a key that
+was already lost before nomination. One nomination is stored per escrow; its
+proposer may replace it, but the counterparty cannot overwrite or cancel it.
+
+All three mutations reject `PAUSE_CREATE` (`Paused`), frozen escrows
+(`EscrowFrozen`), and disputed escrows (`InvalidStatus`). Targets must differ from
+both parties and the escrow contract (`InvalidParties`) and the current admin
+(`AdminCannotBeParty`). Acceptance rechecks these conditions. Missing nominations
+use `ChangeOrderNotFound`; a caller outside the current role or a different
+nomination's proposer receives `Unauthorized`.
+
+Acceptance changes the stored role, appends the id to the nominee's historical
+party index, and moves the open slot for a non-terminal client handover, enforcing
+the nominee's open-escrow cap. Existing indexes remain append-only history; they
+never confer authority. Use `get_contract` for current ownership. A repeated
+handover back to an earlier address appends another historical entry.
+Refund contributions belonging to the old address move to the nominee, combining
+with any existing contribution without changing total funds or liabilities.
+Outstanding settlement, amendment, and change-order proposals are invalidated.
+Explicit payout/team routing and previously recorded reputation remain unchanged.
+
+Versioned events `(EVENT_SCHEMA_V, "party_p" | "party_a" | "party_c", id)` carry
+the `PartyChange` record for proposal, acceptance, and cancellation respectively.
+The pending key participates in escrow TTL extension and compaction cleanup.
+The `party_change_*` tests cover authority, invalid nominees, replacement/cancel,
+pause/dispute/freeze, refund conservation, open caps, events, TTL and cleanup.

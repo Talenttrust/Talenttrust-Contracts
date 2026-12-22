@@ -9,11 +9,13 @@ Cross-check source: [`contracts/escrow/src/lib.rs`](../../contracts/escrow/src/l
 
 ## One-Token-per-Escrow Assumption
 
-Each deployed escrow instance custodies **exactly one** Stellar Asset Contract (SAC)
-token. The token address is stored under `DataKey::SettlementToken` and must be bound
-before `create_contract` or any fund-moving entrypoint can execute. The bound token address
-is persisted on each contract record at creation. There is no support for multi-token
-escrows; all milestone amounts are denominated in stroops of this single token.
+Each escrow record custodies **exactly one** Stellar Asset Contract (SAC) token, and the
+token is chosen per escrow. The creator passes the `token: Address` argument to
+`create_contract`, `create_contract_with_review`, `create_contract_sequential`,
+`create_and_fund`, or `create_stream`, and the address is persisted on the escrow record
+(`EscrowContract.token`) at creation. There is no contract-wide settlement token: one
+deployed escrow contract may hold escrows in different tokens, with each escrow's
+milestone amounts denominated in stroops of that escrow's token.
 
 ## New: Claimable Payout Fallback
 
@@ -24,64 +26,61 @@ cannot freeze other payouts or the entire escrow lifecycle.
 
 ### Data Key
 
-- **`DataKey::Claimable(token, address)`** — Stores a claimable balance for a specific
-  recipient of a specific token. The balance is the amount of stroops the recipient can
-  claim once the transfer restriction is removed.
+- **`DataKey::Claimable(recipient, token)`** — Stores the outstanding claimable credit for a
+  recipient of a token. The value is the number of stroops the recipient can claim once the
+  transfer restriction is removed.
 
 ### Claimable Balance Accounting
 
-Claimable balances are included in the escrow's liability accounting via `DataKey::Liability`.
-When a claimable balance is credited, the liability is increased accordingly. When the
-recipient later claims the funds, the liability is decreased.
+Claimable credits are covered by the escrow's `DataKey::Liability(token)` counter. A failed
+payout leaves the recipient's amount in the token liability (the escrow-side debit of the
+payout is offset, so the liability still covers the unclaimed credit). `claim_funds`
+decreases the liability by the amount actually paid once the transfer finally succeeds.
+Because the credit is always covered by liability, `sweep_surplus` can never take it.
 
 ## Entrypoint Fund-Flow Map
 
 | Entrypoint | Source | Destination | Amount |
 |---|---|---|---|
-| `bind_settlement_token` | — | — | No transfer; records the SAC address in persistent storage. |
+| `create_contract` (and other creation entrypoints) | — | — | No transfer; persists the escrow record including the creator-chosen SAC `token` address (checked against the optional allowlist). |
 | `deposit_funds` | Client wallet | Escrow contract address | Exact `amount` argument (must equal total unfunded milestones). |
 | `release_milestone` | Escrow contract address | Freelancer wallet | `milestone.amount − protocol_fee`; fee is retained inside the escrow contract. |
 | `refund_funders` | Escrow contract address | Funders' wallets | Pro-rata share of held funds. |
 | `cancel_contract` | Escrow contract address | Client wallet | All funded-but-unreleased amounts returned (except milestone-backed funds). |
 | `withdraw_protocol_fees` | Escrow contract address | Protocol treasury | Accumulated fee balance. |
-| `try_pay_out_with_fee_fallback` | Escrow contract address | Recipient wallet **or** claimable balance | Net amount after fee; falls back to claimable on transfer failure. |
-| `claim_funds` | Claimable balance | Recipient wallet | Recipient claims their outstanding claimable balance. |
-| `try_get_claimable` | — | — | Read-only: returns the claimable balance for a given token/address pair. |
+| `release_milestone` / `refund_funders` / `cancel_contract` / `resolve_dispute` / `emergency_withdraw` / `accept_settlement` | Escrow contract address | Recipient wallet **or** claimable credit | Contract-to-recipient payouts use `try_transfer`; on failure the amount is credited to `DataKey::Claimable(recipient, token)` instead of reverting. |
+| `claim_funds(recipient, token)` | Escrow contract address | Recipient wallet | Pays the recipient's outstanding claimable credit (PAUSE_RELEASE-gated); returns the amount paid, or `0` when nothing is claimable or the retry still fails. |
+| `get_claimable(recipient, token)` | — | — | Read-only: returns the outstanding claimable credit for a `(recipient, token)` pair, `0` if none. |
 
-## Token-Binding Step (`bind_settlement_token`)
+## Per-Escrow Token Selection
 
-`bind_settlement_token(admin, token)` is the **write-once** configuration step that
-records the SAC address under `DataKey::SettlementToken`.
+There is no contract-wide token-binding step. Each escrow stores the token address chosen
+by its creator:
 
-- Requires `initialize` to have been called (`NotInitialized` error otherwise).
-- Requires the caller to be the stored admin (`UnauthorizedRole` otherwise).
-- Rejects a second call when a token is already bound (`SettlementTokenAlreadyBound`).
-- **Pre-bind probe (issue #723):** Before persisting the token address, the
-  entrypoint performs a read-only probe to verify the supplied address is a live
-  SAC token contract:
-  1. Calls `token::Client::balance(env.current_contract_address())` against the
-     candidate address. If the address does not implement the SAC token
-     interface, the call panics and the bind is rejected.
-  2. Rejects `env.current_contract_address()` (the escrow contract itself) with
-     `SettlementTokenIsSelf` — binding self creates a circular custody reference.
-  3. Rejects the stored admin address with `SettlementTokenIsAdmin` — conflating
-     governance authority with the settlement token role is a privilege-separation
-     violation.
-- `set_settlement_token` is a deprecated alias retained for backward compatibility;
-  new code must call `bind_settlement_token`.
+- All creation entrypoints (`create_contract`, `create_contract_with_review`,
+  `create_contract_sequential`, `create_and_fund`, `create_stream`) take a
+  `token: Address` argument and persist it on the `EscrowContract` record.
+- When the admin has enabled the optional token allowlist, `build_escrow` rejects tokens
+  that are not allowlisted (`EscrowError::InvalidParties`). See
+  [Admin Token Allowlist](#admin-token-allowlist) below.
+- Allowlist changes only affect new escrows; existing escrows keep using their stored
+  token.
 
 ### Reentrancy Mitigation
 
 All downstream money-flow entrypoints (`deposit_funds`, `release_milestone`,
-`cancel_contract`, `refund_funders`, `try_pay_out_with_fee_fallback`) follow strict
+`cancel_contract`, `refund_funders`, `claim_funds`) follow strict
 **state-before-transfer** (Checks-Effects-Interactions) ordering: contract state
 is finalized *before* any `token::Client::transfer` call. A malicious token
 contract that re-enters the escrow during a transfer will observe the
 already-mutated state and cannot double-spend or front-run the operation.
 
-After binding, every fund-moving entrypoint reads this key via
-`Escrow::read_settlement_token`. If the key is absent at call time the contract panics
-with `SettlementTokenNotConfigured`.
+Every fund-moving entrypoint loads the escrow record and uses its stored `token` field.
+Transfers go through the internal `transfer_checked` helper, which verifies that the
+contract's balance delta matches the requested amount exactly and returns
+`EscrowError::TransferAmountMismatch` otherwise (protecting against fee-on-transfer,
+rebasing, or misreporting tokens). Obligations are tracked per token in
+`DataKey::Liability(token)`.
 
 ## Deposit (`deposit_funds`)
 
@@ -91,8 +90,10 @@ Client wallet ──[SAC transfer]──► Escrow contract address
 
 1. Validates `amount > 0`, contract exists, caller is the client, and contract is in
    `Created` status.
-2. Calls `token::Client::transfer(from: client, to: escrow_address, amount)` — the SAC
-   deducts from the client's on-chain balance and credits the escrow contract address.
+2. Calls `transfer_checked` with the escrow's stored `token` (`token::Client::transfer`
+   plus a balance-delta check) — the SAC deducts from the client's on-chain balance and
+   credits the escrow contract address, and the contract's liability for that token is
+   increased.
 3. Updates `contract.funded_amount += amount` and `contract.total_deposited += amount`.
 4. Transitions status to `Funded` once `funded_amount >= sum(milestones)`.
 
@@ -113,30 +114,33 @@ Escrow contract address ──[SAC transfer, net of fee]──► Freelancer wal
 
 ### Fallback: Failed Transfer → Claimable Balance
 
-If the token transfer in step 3 fails (the recipient's token contract rejects the transfer),
-instead of reverting the entire operation:
+The contract pays recipients through the internal `transfer_payout` helper, which uses
+`token::Client::try_transfer`. If the recipient cannot receive (deactivated account or a
+missing trustline on a Stellar asset, etc.) the payout does not revert:
 
-1. The contract **credits the freelancer's claimable balance** with `milestone.amount − fee`.
-2. The liability is increased by the claimable amount.
-3. The event `claimable` is emitted with `(id, token, freelancer, amount)`.
-4. The escrow **continues operating** — other milestones can still be released, and the
-   escrow is not stuck in an inconsistent state.
+1. The contract **credits** `DataKey::Claimable(recipient, token)` with the unpaid amount.
+2. The amount stays in the token liability so it is never treated as surplus.
+3. A versioned event `(1, "claimable")` with a `ClaimableEvent { recipient, token, amount }`
+   payload is emitted.
+4. The escrow **continues operating** — other milestones, payees and the escrow lifecycle
+   proceed normally.
 
-The recipient can later claim their funds by calling `claim_funds(token, recipient)` once
-the transfer restriction is removed (e.g., after updating their address or the token
-contract being updated).
+Successful transfers keep the `TransferAmountMismatch` balance-delta check. The recipient
+later collects the credit by calling `claim_funds(recipient, token)` once the transfer
+restriction is removed.
 
-## Failed Transfer Behavior (`try_pay_out_with_fee_fallback`)
+## Payout Helper (`transfer_payout`)
 
-This entrypoint replaces the normal `pay_out_with_fee` for scenarios where a recipient
-might have a blocked or rejecting token contract.
+Every contract-to-recipient payout — `pay_out_with_fee` (protocol fee and freelancer side),
+`distribute` (team split), `refund_funders`, `refund_funders_shrink`, and the bond returns in
+`resolve_dispute`, `emergency_withdraw` and `accept_settlement` — transfers through the
+internal `transfer_payout` helper:
 
-1. Attempts the token transfer using `token::Client::try_transfer`.
-2. **On success**: Preserves normal-token behavior and event semantics (same as `pay_out_with_fee`).
-3. **On failure**: Credits the intended recipient's claimable balance instead of reverting.
-   The liability is adjusted to include the claimable amount.
-4. **Duplicate protection**: A claimable balance is only credited once per payout; subsequent
-   calls either reduce the existing balance or return an error.
+1. Calls `token::Client::try_transfer(contract, recipient, amount)`.
+2. **On success**: verifies the contract balance moved by exactly `amount`
+   (`TransferAmountMismatch` otherwise) — normal-token behavior is unchanged.
+3. **On failure**: credits the recipient's claimable credit instead of reverting. The amount
+   remains in the token liability; a credit is only recorded once per payout amount.
 
 ## Refund Funders (`refund_funders`)
 
@@ -153,60 +157,62 @@ Escrow contract address ──[SAC transfer]──► Funders' wallets
 The contract address holds the funded balance; refunds are sent directly to each funder's
 address.
 
-## Claim Funds (`claim_funds`)
+## Claim Funds (`claim_funds(recipient, token)`)
 
 ```
-Recipient calls: claim_funds(token, caller)
+Recipient ──[claim_funds(recipient, token)]──► Escrow contract address
 ```
 
-1. Authenticates the recipient (`caller.require_auth()`).
-2. Reads their claimable balance from `DataKey::Claimable(token, caller)`.
-3. Rejects if the balance is zero (no funds to claim).
-4. Attempts the token transfer from the contract to the recipient.
-5. **On success**: Reduces or clears the claimable balance; liability is decreased.
-6. **On failure**: Preserves the claimable balance; liability remains unchanged.
-7. Emits `claimable` event with updated state.
+1. Gated by `PAUSE_RELEASE`; requires `recipient.require_auth()`.
+2. Reads the outstanding credit from `DataKey::Claimable(recipient, token)`.
+3. If nothing is outstanding, returns `0`.
+4. Retries `token::Client::try_transfer(contract, recipient, amount)`.
+5. **On success**: clears the stored credit, decreases the liability by `amount`, and returns
+   the amount paid.
+6. **On failure**: preserves the credit and returns `0` so the recipient can retry later; the
+   liability is unchanged.
+
+A successful claim pays the credit exactly once; a second call finds nothing outstanding and
+returns `0`.
 
 **Key behaviors:**
-- Prevents reentrancy: the claim is executed in a single VM step; no intermediate state
-  that a malicious token could re-enter.
-- Duplicate claims are handled: if the balance is already zero, the call returns an error
-  rather than crediting again.
-- Liability accounting is correct: `get_liability` includes claimable balances, and
-  `sweep_surplus` never takes funds reserved for claimable recipients.
+- `get_liability` includes unclaimed credits, and `sweep_surplus` never takes funds reserved
+  for claimable recipients.
+- Only the `recipient` must authorize; the credit is keyed by `(recipient, token)`.
 
-## Get Liability (`get_liability`)
+## Get Liability (`get_liability(token)`)
 
-Returns the total amount the contract owes across all live escrows, including:
-
-- Held milestone balances (released + unreleased).
-- Claimable balances for all recipients.
-- Protocol fee accumulations.
-
-**Formula**: `liability = sum(held per token) + sum(claimable per token)`
-
-This ensures that auditors and integrators can verify the contract's solvency at any time.
+**Formula**: for each token, `DataKey::Liability(token)` (read via `get_liability(token)`)
+aggregates that token's obligations — held milestone balances, claimable balances, and
+protocol fee accumulations. The contract is solvent for a token when its balance of that
+token is at least that token's liability. This ensures that auditors and integrators can
+verify the contract's solvency at any time.
+Returns the per-token `DataKey::Liability(token)` counter: the total amount the contract still
+owes to live escrows and to unclaimed claimable credits.
+Unclaimed credits remain part of this counter — a failed payout leaves the recipient's amount
+in the liability (offset against the escrow-side debit) until `claim_funds` pays it out.
+Auditors can therefore rely on `token.balance(contract) >= get_liability(token)` at all times.
 
 ## Sweep Surplus (`sweep_surplus`)
 
-Never takes funds reserved for claimable recipients. The surplus sweep only operates on
-funds that are not subject to any claimable balance. If a claimable balance exists for a
-given token/address, the sweep skips that portion of the balance.
-
-**Invariant**: `sweep_surplus` never reduces a claimable balance below its current stored value.
+Admin-only: transfers `balance − liability` (the surplus above aggregate liabilities) to a
+chosen address. Because unclaimed credits are part of the liability, `sweep_surplus` can
+never take funds reserved for a claimable recipient; when the entire balance is owed it
+returns `NoSurplus`.
 
 ## Normal Token Transfer Behavior
 
 All existing token transfer logic (`release_milestone`, `refund_funders`, `cancel_contract`)
-continues to behave as before when transfers succeed. The claimable fallback is only
-activated when `try_transfer` returns a failure (revert).
+behaves as before when transfers succeed. The claimable fallback is only activated when
+`try_transfer` fails.
 
 ## Events
 
-New events introduced for claimable balances:
+The claimable fallback emits one structured, versioned event:
 
-- `claimable(id, token, address, amount)` — Emitted when a claimable balance is credited
-  or claimed.
+- `(1, "claimable")` → `ClaimableEvent { recipient, token, amount }` — emitted whenever a
+  failed payout is recorded as a claimable credit. It carries two topics (the schema version
+  and `"claimable"`); the payload holds the recipient, token and amount.
 
 
 ---
