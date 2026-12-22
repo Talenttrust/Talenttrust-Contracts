@@ -14764,3 +14764,44 @@ fn arbiter_wrong_caller_cannot_resolve() {
         Err(Ok(EscrowError::Unauthorized))
     );
 }
+
+#[test]
+fn resign_clears_submitted_markers() {
+    let s = setup();
+    // Two-milestone escrow: submit milestone 0, then freelancer resigns.
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 100 * U],
+    );
+    s.escrow.deposit_funds(&id, &(200 * U));
+    // Freelancer submits milestone 0.
+    s.escrow.submit_milestone(&id, &0);
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &0),
+        MilestoneStatus::Submitted
+    );
+    assert!(s.escrow.get_submitted_at(&id, &0).is_some());
+
+    // Freelancer resigns — refunds all unreleased funds including those backing
+    // the submitted milestone.
+    s.escrow.resign(&id);
+
+    // After resignation, Submitted markers must be cleared.
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &0),
+        MilestoneStatus::Pending
+    );
+    assert!(s.escrow.get_submitted_at(&id, &0).is_none());
+    // Milestone 1 was never submitted; it must remain Pending too.
+    assert_eq!(
+        s.escrow.get_milestone_status(&id, &1),
+        MilestoneStatus::Pending
+    );
+    // Escrow is now Cancelled.
+    assert_eq!(
+        s.escrow.get_contract(&id).status,
+        ContractStatus::Cancelled
+    );
+}

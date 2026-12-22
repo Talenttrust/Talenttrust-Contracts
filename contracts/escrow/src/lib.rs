@@ -872,6 +872,15 @@ pub struct RatingRecord {
 }
 
 #[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientRatingRecord {
+    pub client: Address,
+    pub rating: u32,
+    pub issued_at: u64,
+    pub voided: bool,
+}
+
+#[contracttype]
 #[derive(Clone)]
 enum DataKey {
     Admin,
@@ -892,6 +901,7 @@ enum DataKey {
     Team(u64),
     ClientReputation(Address),
     ClientRated(u64),
+    ClientRating(u64),
     Sequential(u64),
     WeightedRep(Address),
     RatingWeight(u64),
@@ -5242,6 +5252,21 @@ impl Escrow {
         if let Some(stream) = stream.as_ref() {
             save_stream(&env, id, stream);
         }
+        // Clear submission and partial-payment markers for all unreleased
+        // milestones.  The refund has already returned the backing funds to the
+        // client, so leaving Submitted entries would cause get_milestone_status
+        // to return Submitted on a Cancelled escrow and claim_milestone to fail
+        // with InsufficientFunds rather than InvalidStatus.
+        for (index, m) in c.milestones.iter().enumerate() {
+            if !m.released {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::Submitted(id, index as u32));
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::MilestonePaid(id, index as u32));
+            }
+        }
         let key = DataKey::Resigned(id);
         env.storage().persistent().set(&key, &true);
         env.storage()
@@ -5476,6 +5501,22 @@ impl Escrow {
         env.storage()
             .persistent()
             .extend_ttl(&rated_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+        let issued_at = env.ledger().timestamp();
+        let client_rating_record = ClientRatingRecord {
+            client: c.client.clone(),
+            rating,
+            issued_at,
+            voided: false,
+        };
+        let client_rating_key = DataKey::ClientRating(id);
+        env.storage()
+            .persistent()
+            .set(&client_rating_key, &client_rating_record);
+        env.storage().persistent().extend_ttl(
+            &client_rating_key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND,
+        );
         events::client_rating(&env, id, c.client.clone(), rating);
         Ok(())
     }
@@ -5547,6 +5588,55 @@ impl Escrow {
     /// - **Errors:** None.
     pub fn get_rating(env: Env, id: u64) -> Option<RatingRecord> {
         env.storage().persistent().get(&DataKey::Rating(id))
+    }
+
+    /// Governance can void fraudulent client ratings, reversing their effect and recording an audit trail.
+    pub fn void_client_rating(env: Env, id: u64, reason: Symbol) -> Result<(), EscrowError> {
+        require_admin(&env)?;
+        require_not_paused(&env, PAUSE_REPUTATION)?;
+
+        let client_rating_key = DataKey::ClientRating(id);
+        let mut record: ClientRatingRecord = env
+            .storage()
+            .persistent()
+            .get(&client_rating_key)
+            .ok_or(EscrowError::RatingNotFound)?;
+
+        if record.voided {
+            return Err(EscrowError::RatingAlreadyVoided);
+        }
+
+        let rep_key = DataKey::ClientReputation(record.client.clone());
+        let mut rep: Reputation = env.storage().persistent().get(&rep_key).unwrap_or_default();
+        rep.total_rating = rep.total_rating.saturating_sub(record.rating);
+        rep.completed_contracts = rep.completed_contracts.saturating_sub(1);
+        env.storage().persistent().set(&rep_key, &rep);
+        env.storage()
+            .persistent()
+            .extend_ttl(&rep_key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND);
+
+        record.voided = true;
+        env.storage()
+            .persistent()
+            .set(&client_rating_key, &record);
+        env.storage().persistent().extend_ttl(
+            &client_rating_key,
+            PERSISTENT_TTL_THRESHOLD,
+            PERSISTENT_TTL_EXTEND,
+        );
+
+        env.events().publish(
+            (symbol_short!("rep_cvoid"), id),
+            (record.client, record.rating, reason),
+        );
+        Ok(())
+    }
+
+    /// Returns the client rating record issued for escrow `id`, or `None` if no rating has been issued.
+    pub fn get_client_rating(env: Env, id: u64) -> Option<ClientRatingRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ClientRating(id))
     }
 
     /// Returns the full `EscrowContract` for `id`.
