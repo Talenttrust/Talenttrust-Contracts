@@ -2945,8 +2945,11 @@ fn summary_tracks_lifecycle_and_milestones() {
             remaining_to_fund: 500 * U,
             milestones_total: 3,
             milestones_released: 0,
+            milestones_reclaimed: 0,
+            milestones_submitted: 0,
             next_unreleased: Some(0),
             next_release_affordable: true,
+            committed: 0,
         }
     );
 
@@ -2963,8 +2966,11 @@ fn summary_tracks_lifecycle_and_milestones() {
             remaining_to_fund: 0,
             milestones_total: 3,
             milestones_released: 0,
+            milestones_reclaimed: 0,
+            milestones_submitted: 0,
             next_unreleased: Some(0),
             next_release_affordable: true,
+            committed: 0,
         }
     );
 
@@ -2981,8 +2987,11 @@ fn summary_tracks_lifecycle_and_milestones() {
             remaining_to_fund: 0,
             milestones_total: 3,
             milestones_released: 1,
+            milestones_reclaimed: 0,
+            milestones_submitted: 0,
             next_unreleased: Some(1),
             next_release_affordable: true,
+            committed: 0,
         }
     );
     assert_eq!(
@@ -3018,8 +3027,11 @@ fn summary_tracks_lifecycle_and_milestones() {
             remaining_to_fund: 0,
             milestones_total: 3,
             milestones_released: 3,
+            milestones_reclaimed: 0,
+            milestones_submitted: 0,
             next_unreleased: None,
             next_release_affordable: false,
+            committed: 0,
         }
     );
 }
@@ -3076,8 +3088,11 @@ fn summary_after_cancel_and_resolve() {
             remaining_to_fund: 100 * U,
             milestones_total: 2,
             milestones_released: 1,
+            milestones_reclaimed: 0,
+            milestones_submitted: 0,
             next_unreleased: Some(1),
             next_release_affordable: false,
+            committed: 0,
         }
     );
 
@@ -3102,10 +3117,54 @@ fn summary_after_cancel_and_resolve() {
             remaining_to_fund: 300 * U,
             milestones_total: 1,
             milestones_released: 0,
+            milestones_reclaimed: 0,
+            milestones_submitted: 0,
             next_unreleased: Some(0),
             next_release_affordable: false,
+            committed: 0,
         }
     );
+}
+
+#[test]
+fn summary_tracks_reclaimed_submitted_and_committed() {
+    let s = setup();
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U, 200 * U, 300 * U],
+    );
+    s.escrow
+        .set_milestone_due(&id, &vec![&s.env, 10_000u64, 20_000u64, 30_000u64]);
+    s.escrow.deposit_funds(&id, &(600 * U));
+    s.escrow.submit_milestone(&id, &1);
+    let summary = s.escrow.get_escrow_summary(&id);
+    assert_eq!(summary.milestones_submitted, 1);
+    assert_eq!(summary.milestones_reclaimed, 0);
+    assert_eq!(summary.committed, 200 * U);
+
+    at_time(&s.env, 10_001);
+    s.escrow.reclaim_overdue(&id, &0);
+    let summary = s.escrow.get_escrow_summary(&id);
+    assert_eq!(summary.milestones_reclaimed, 1);
+    assert_eq!(summary.milestones_submitted, 1);
+    assert_eq!(summary.next_unreleased, Some(0));
+    assert_eq!(summary.committed, 200 * U);
+
+    s.escrow.cancel_contract(&id);
+    let cancelled = s.escrow.get_escrow_summary(&id);
+    assert_eq!(cancelled.status, ContractStatus::Cancelled);
+    assert_eq!(cancelled.committed, summary.committed);
+    assert_eq!(cancelled.funded_amount, summary.committed);
+
+    at_time(&s.env, 10_001 + DEFAULT_REVIEW_WINDOW_SECS);
+    s.escrow.claim_milestone(&id, &1);
+    let claimed = s.escrow.get_escrow_summary(&id);
+    assert_eq!(claimed.milestones_reclaimed, 1);
+    assert_eq!(claimed.milestones_submitted, 0);
+    assert_eq!(claimed.milestones_released, 1);
+    assert_eq!(claimed.committed, 0);
 }
 
 #[test]
@@ -9633,6 +9692,121 @@ fn dispute_fee_only_on_freelancer_share_and_cancel_free() {
     s.escrow.cancel_contract(&id2);
     assert_eq!(s.token.balance(&s.client), 900 * U);
     assert_eq!(s.token.balance(&treasury), 5 * U);
+}
+
+#[test]
+fn fee_with_three_way_team_split_release() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    set_fee_timelocked(&s, 100, &treasury);
+    let teammate_a = Address::generate(&s.env);
+    let teammate_b = Address::generate(&s.env);
+    let amount = 1_000_001i128;
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, amount],
+    );
+    let payees = vec![
+        &s.env,
+        (s.freelancer.clone(), 5_000u32),
+        (teammate_a.clone(), 3_000u32),
+        (teammate_b.clone(), 2_000u32),
+    ];
+    s.escrow.set_team_split(&id, &payees);
+    s.escrow.deposit_funds(&id, &amount);
+    s.escrow.release_milestone(&id, &0);
+
+    // Fee 1% of 1_000_001 floors to 10_000; net 990_001 splits to
+    // 495_000/297_000/198_000, and the lead gets the 1-unit remainder.
+    assert_eq!(s.token.balance(&treasury), 10_000);
+    assert_eq!(s.token.balance(&s.freelancer), 495_001);
+    assert_eq!(s.token.balance(&teammate_a), 297_000);
+    assert_eq!(s.token.balance(&teammate_b), 198_000);
+    assert_eq!(
+        s.token.balance(&treasury)
+            + s.token.balance(&s.freelancer)
+            + s.token.balance(&teammate_a)
+            + s.token.balance(&teammate_b),
+        amount
+    );
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - amount);
+}
+
+#[test]
+fn fee_with_payout_address_release() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    set_fee_timelocked(&s, 100, &treasury);
+    let payout_wallet = Address::generate(&s.env);
+    let amount = 1_000_099i128;
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, amount],
+    );
+    s.escrow.set_payout_address(&id, &payout_wallet);
+    s.escrow.deposit_funds(&id, &amount);
+    s.escrow.release_milestone(&id, &0);
+
+    // Fee 1% of 1_000_099 floors to 10_000; net 990_099 goes to the payout address.
+    assert_eq!(s.token.balance(&treasury), 10_000);
+    assert_eq!(s.token.balance(&payout_wallet), 990_099);
+    assert_eq!(s.token.balance(&s.freelancer), 0);
+    assert_eq!(
+        s.token.balance(&treasury) + s.token.balance(&payout_wallet),
+        amount
+    );
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - amount);
+}
+
+#[test]
+fn fee_with_team_split_dispute_settlement() {
+    let s = setup();
+    let treasury = Address::generate(&s.env);
+    set_fee_timelocked(&s, 100, &treasury);
+    let teammate_a = Address::generate(&s.env);
+    let teammate_b = Address::generate(&s.env);
+    let amount = 4_000_004i128;
+    let id = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, amount],
+    );
+    let payees = vec![
+        &s.env,
+        (s.freelancer.clone(), 5_000u32),
+        (teammate_a.clone(), 3_000u32),
+        (teammate_b.clone(), 2_000u32),
+    ];
+    s.escrow.set_team_split(&id, &payees);
+    s.escrow.deposit_funds(&id, &amount);
+    open_dispute_bonded(&s, &id, &s.freelancer);
+    resolve_refunding_bond(&s, &id, &2_500);
+
+    // 25% of 4_000_004 is the freelancer share 1_000_001; fee 1%=10_000;
+    // net 990_001 splits to 495_000/297_000/198_000 plus 1 to the lead.
+    assert_eq!(s.token.balance(&treasury), 10_000);
+    assert_eq!(s.token.balance(&s.freelancer), 495_001);
+    assert_eq!(s.token.balance(&teammate_a), 297_000);
+    assert_eq!(s.token.balance(&teammate_b), 198_000);
+    assert_eq!(
+        s.token.balance(&treasury)
+            + s.token.balance(&s.freelancer)
+            + s.token.balance(&teammate_a)
+            + s.token.balance(&teammate_b),
+        1_000_001
+    );
+    assert_eq!(s.token.balance(&s.client), 1_000 * U - 1_000_001);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Resolved);
+    assert_eq!(c.released_amount, 1_000_001);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
 }
 
 #[test]

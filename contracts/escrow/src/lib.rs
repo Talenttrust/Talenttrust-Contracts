@@ -263,8 +263,11 @@ pub struct EscrowSummary {
     pub remaining_to_fund: i128,
     pub milestones_total: u32,
     pub milestones_released: u32,
+    pub milestones_reclaimed: u32,
+    pub milestones_submitted: u32,
     pub next_unreleased: Option<u32>,
     pub next_release_affordable: bool,
+    pub committed: i128,
 }
 
 /// Compact record kept for a terminal escrow after `compact_escrow`.
@@ -1111,12 +1114,24 @@ fn escrow_exists(env: &Env, id: u64) -> bool {
 
 fn summarize(env: &Env, c: &EscrowContract) -> Result<EscrowSummary, EscrowError> {
     let mut milestones_released = 0u32;
+    let mut milestones_reclaimed = 0u32;
+    let mut milestones_submitted = 0u32;
     let mut next_unreleased: Option<u32> = None;
     for (i, m) in c.milestones.iter().enumerate() {
         if m.released {
             milestones_released += 1;
+        } else {
+            let index = i as u32;
+            if is_reclaimed(env, c.id, index) {
+                milestones_reclaimed += 1;
+            }
+            if submitted_at(env, c.id, index).is_some() {
+                milestones_submitted += 1;
+            }
+            if next_unreleased.is_none() {
+                next_unreleased = Some(index);
+            }
         } else if next_unreleased.is_none() && !is_reclaimed(env, c.id, i as u32) {
-            next_unreleased = Some(i as u32);
         }
     }
     // Checked subtraction: a corrupt legacy record yields `ArithmeticOverflow`
@@ -1134,6 +1149,7 @@ fn summarize(env: &Env, c: &EscrowContract) -> Result<EscrowSummary, EscrowError
         Some(index) => c.milestones.get(index).map(|m| held >= m.amount).unwrap_or(false),
         None => false,
     };
+    let committed = submitted_backing(env, c)?.min(held);
     Ok(EscrowSummary {
         id: c.id,
         status: c.status,
@@ -1144,8 +1160,11 @@ fn summarize(env: &Env, c: &EscrowContract) -> Result<EscrowSummary, EscrowError
         remaining_to_fund,
         milestones_total: c.milestones.len(),
         milestones_released,
+        milestones_reclaimed,
+        milestones_submitted,
         next_unreleased,
         next_release_affordable,
+        committed,
     })
 }
 
