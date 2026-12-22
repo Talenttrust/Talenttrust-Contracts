@@ -11029,6 +11029,7 @@ fn withdraw_deposit_blocked_in_non_created_frozen_and_paused_states() {
     );
 }
 
+        | DataKey::OpenCountBackfill(_)
         | DataKey::MilestoneDueAck(_)
         | DataKey::Evidence(_)
         | DataKey::Resignations(_) => {}
@@ -12486,6 +12487,82 @@ fn open_escrow_slot_freed_on_expiry() {
     assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Cancelled);
     assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
     create_open_escrow(&s);
+}
+
+#[test]
+fn recount_open_escrows_backfills_legacy_clients() {
+    let s = setup();
+    let created = create_open_escrow(&s);
+    let _funded = create_open_escrow(&s);
+    s.escrow.deposit_funds(&_funded, &(100 * U));
+    let disputed = create_open_escrow(&s);
+    s.escrow.deposit_funds(&disputed, &(100 * U));
+    open_dispute_bonded(&s, &disputed, &s.client);
+    let completed = create_open_escrow(&s);
+    s.escrow.deposit_funds(&completed, &(100 * U));
+    s.escrow.release_milestone(&completed, &0);
+
+    // Simulate a legacy client whose escrows predate the OpenCount counter.
+    s.env.as_contract(&s.escrow.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .remove(&DataKey::OpenCount(s.client.clone()));
+    });
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+
+    assert_eq!(s.escrow.recount_open_escrows(&s.client, &0, &50), 3);
+    let (topics, data) = last_global_event(&s);
+    let topic: Symbol = topics.get(0).unwrap().try_into_val(&s.env).unwrap();
+    assert_eq!(topic, symbol_short!("recount"));
+    let value: u32 = data.try_into_val(&s.env).unwrap();
+    assert_eq!(value, 3);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 3);
+
+    // Idempotent: a repeated recount returns the same count.
+    assert_eq!(s.escrow.recount_open_escrows(&s.client, &0, &50), 3);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 3);
+
+    // Cap enforcement now sees the backfilled count.
+    s.escrow.set_max_open_escrows(&3);
+    assert_eq!(
+        s.escrow.try_create_contract(
+            &s.client,
+            &s.freelancer,
+            &s.token.address,
+            &vec![&s.env, 100 * U],
+        ),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    s.escrow.cancel_contract(&created);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 2);
+    create_open_escrow(&s);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 3);
+}
+
+#[test]
+fn recount_open_escrows_pages_and_is_idempotent() {
+    let s = setup();
+    for _ in 0..51 {
+        create_open_escrow(&s);
+    }
+    s.env.as_contract(&s.escrow.address, || {
+        s.env
+            .storage()
+            .persistent()
+            .remove(&DataKey::OpenCount(s.client.clone()));
+    });
+
+    // First page only records progress; repeating it does not double-count.
+    assert_eq!(s.escrow.recount_open_escrows(&s.client, &0, &50), 50);
+    assert_eq!(s.escrow.recount_open_escrows(&s.client, &0, &50), 50);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 0);
+
+    // Final page writes the total; repeating it returns the same total.
+    assert_eq!(s.escrow.recount_open_escrows(&s.client, &50, &50), 51);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 51);
+    assert_eq!(s.escrow.recount_open_escrows(&s.client, &50, &50), 51);
+    assert_eq!(s.escrow.get_open_escrows(&s.client), 51);
 }
 
 #[test]
