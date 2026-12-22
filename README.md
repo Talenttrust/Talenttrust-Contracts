@@ -139,6 +139,7 @@ Persistent entries are extended to `PERSISTENT_TTL_EXTEND` (~30 days of ledgers)
 | --- | --- | --- |
 | `extend_escrow_ttl(id)` | anyone | Extend an escrow entry (or its receipt) and all of its existing side entries; `ContractNotFound` if missing |
 | `extend_reputation_ttl(addr)` | anyone | Extend an address's reputation, weighted reputation, client reputation, outcomes and bonus totals |
+| `extend_party_ttl(party, start_page, max_pages)` | anyone | Extend a party's client/freelancer escrow counts, open-escrow counter and up to `max_pages` (capped at 10) client/freelancer index pages from `start_page`; missing pages are ignored |
 
 ### Arithmetic
 

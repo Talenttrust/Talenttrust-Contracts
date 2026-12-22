@@ -9747,6 +9747,106 @@ fn party_index_pages_never_exceed_page_size() {
     }
 }
 
+#[test]
+fn party_ttl_extends_both_indexes_counts_and_open_counter() {
+    let s = setup();
+    let party = Address::generate(&s.env);
+    let counterparty = Address::generate(&s.env);
+    for _ in 0..110 {
+        s.escrow
+            .create_contract(&party, &counterparty, &s.token.address, &vec![&s.env, U]);
+    }
+    for _ in 0..60 {
+        s.escrow
+            .create_contract(&counterparty, &party, &s.token.address, &vec![&s.env, U]);
+    }
+
+    s.env.ledger().set_sequence_number(QUIET);
+    let stale_keys = [
+        DataKey::ClientEscrows(party.clone()),
+        DataKey::FreelancerEscrows(party.clone()),
+        DataKey::OpenCount(party.clone()),
+        DataKey::ClientPage(party.clone(), 0),
+        DataKey::ClientPage(party.clone(), 1),
+        DataKey::ClientPage(party.clone(), 2),
+        DataKey::FreelancerPage(party.clone(), 0),
+        DataKey::FreelancerPage(party.clone(), 1),
+    ];
+    for key in &stale_keys {
+        assert!(persistent_ttl(&s, key) < PERSISTENT_TTL_THRESHOLD);
+    }
+
+    s.escrow.extend_party_ttl(&party, &0, &2);
+    for key in [
+        DataKey::ClientEscrows(party.clone()),
+        DataKey::FreelancerEscrows(party.clone()),
+        DataKey::OpenCount(party.clone()),
+        DataKey::ClientPage(party.clone(), 0),
+        DataKey::ClientPage(party.clone(), 1),
+        DataKey::FreelancerPage(party.clone(), 0),
+        DataKey::FreelancerPage(party.clone(), 1),
+    ] {
+        assert!(persistent_ttl(&s, &key) >= PERSISTENT_TTL_THRESHOLD);
+    }
+    // Page 2 of the client index was not requested.
+    assert!(persistent_ttl(&s, &DataKey::ClientPage(party.clone(), 2)) < PERSISTENT_TTL_THRESHOLD);
+    assert!(instance_ttl(&s) >= PERSISTENT_TTL_THRESHOLD);
+
+    s.escrow.extend_party_ttl(&party, &2, &1);
+    assert!(persistent_ttl(&s, &DataKey::ClientPage(party.clone(), 2)) >= PERSISTENT_TTL_THRESHOLD);
+}
+
+#[test]
+fn party_ttl_clamps_page_cap_and_ignores_out_of_range_pages() {
+    let s = setup();
+    let party = Address::generate(&s.env);
+    let counterparty = Address::generate(&s.env);
+    for _ in 0..501 {
+        s.escrow
+            .create_contract(&party, &counterparty, &s.token.address, &vec![&s.env, U]);
+    }
+    s.escrow
+        .create_contract(&counterparty, &party, &s.token.address, &vec![&s.env, U]);
+
+    s.env.ledger().set_sequence_number(QUIET);
+    // Zero pages still extends the counts and open counter.
+    s.escrow.extend_party_ttl(&party, &0, &0);
+    assert!(persistent_ttl(&s, &DataKey::ClientEscrows(party.clone())) >= PERSISTENT_TTL_THRESHOLD);
+    assert!(
+        persistent_ttl(&s, &DataKey::FreelancerEscrows(party.clone())) >= PERSISTENT_TTL_THRESHOLD
+    );
+    assert!(persistent_ttl(&s, &DataKey::OpenCount(party.clone())) >= PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &DataKey::ClientPage(party.clone(), 0)) < PERSISTENT_TTL_THRESHOLD);
+
+    // An oversized max_pages is capped at MAX_PARTY_TTL_PAGES (10).
+    s.escrow.extend_party_ttl(&party, &0, &u32::MAX);
+    for page in 0..MAX_PARTY_TTL_PAGES {
+        assert!(
+            persistent_ttl(&s, &DataKey::ClientPage(party.clone(), page))
+                >= PERSISTENT_TTL_THRESHOLD,
+            "page {page} was not extended"
+        );
+    }
+    assert!(
+        persistent_ttl(&s, &DataKey::ClientPage(party.clone(), MAX_PARTY_TTL_PAGES))
+            < PERSISTENT_TTL_THRESHOLD
+    );
+
+    // A start_page past the last existing page is ignored without panicking.
+    s.escrow.extend_party_ttl(&party, &u32::MAX, &5);
+    s.escrow.extend_party_ttl(&party, &999, &5);
+    assert!(
+        persistent_ttl(&s, &DataKey::ClientPage(party.clone(), MAX_PARTY_TTL_PAGES))
+            < PERSISTENT_TTL_THRESHOLD
+    );
+
+    // A party with no index entries is a harmless no-op.
+    let stranger = Address::generate(&s.env);
+    s.escrow
+        .extend_party_ttl(&stranger, &0, &MAX_PARTY_TTL_PAGES);
+    assert!(instance_ttl(&s) >= PERSISTENT_TTL_THRESHOLD);
+}
+
 // ---------------------------------------------------------------------------
 // Linear vesting stream escrows
 // ---------------------------------------------------------------------------

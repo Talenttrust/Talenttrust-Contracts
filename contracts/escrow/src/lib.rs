@@ -38,6 +38,8 @@ pub const MAX_MIGRATE_BATCH: u32 = 50;
 /// Maximum number of escrow ids stored in a single per-party index entry and
 /// the maximum page size returned by the paginated index read APIs.
 pub const ESCROW_INDEX_PAGE_SIZE: u32 = 50;
+/// Maximum number of index pages `extend_party_ttl` extends per call.
+pub const MAX_PARTY_TTL_PAGES: u32 = 10;
 pub const BPS_DENOMINATOR: i128 = 10_000;
 /// 48-hour time-lock delay before a scheduled WASM upgrade can be executed.
 pub const UPGRADE_DELAY_SECS: u64 = 172_800;
@@ -5039,6 +5041,24 @@ impl Escrow {
         ];
         for key in keys.iter() {
             extend_if_present(&env, key);
+        }
+        bump_instance(&env);
+    }
+
+    /// Permissionless keep-alive for a party's escrow index counts, up to
+    /// `max_pages` (capped at [`MAX_PARTY_TTL_PAGES`]) client and freelancer
+    /// index pages starting at `start_page`, and its open-escrow counter.
+    pub fn extend_party_ttl(env: Env, party: Address, start_page: u32, max_pages: u32) {
+        extend_if_present(&env, &DataKey::ClientEscrows(party.clone()));
+        extend_if_present(&env, &DataKey::FreelancerEscrows(party.clone()));
+        extend_if_present(&env, &DataKey::OpenCount(party.clone()));
+        let pages = core::cmp::min(max_pages, MAX_PARTY_TTL_PAGES);
+        for offset in 0..pages {
+            let Some(page) = start_page.checked_add(offset) else {
+                break;
+            };
+            extend_if_present(&env, &DataKey::ClientPage(party.clone(), page));
+            extend_if_present(&env, &DataKey::FreelancerPage(party.clone(), page));
         }
         bump_instance(&env);
     }
