@@ -8958,6 +8958,394 @@ fn stream_auth_schedule_and_milestone_api_guards() {
     assert_eq!(s.token.balance(&s.freelancer), 0);
 }
 
+// ---------------------------------------------------------------------------
+// Mutual stream extensions
+// ---------------------------------------------------------------------------
+
+fn escrow_liability(s: &Setup) -> i128 {
+    s.env
+        .as_contract(&s.escrow.address, || liability_of(&s.env, &s.token.address))
+}
+
+#[test]
+fn stream_extension_preserves_vested_and_reaches_new_amount_at_new_end() {
+    let s = setup();
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &10_000,
+        &20_000,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 14_000); // 40% vested
+    assert_eq!(s.escrow.vested(&id), 40 * U);
+
+    s.escrow.propose_stream_extension(&id, &s.client, &(100 * U), &30_000);
+    assert_eq!(
+        s.escrow.get_stream_extension(&id),
+        Some(StreamExtension {
+            proposer: s.client.clone(),
+            new_amount: 100 * U,
+            new_end: 30_000,
+        })
+    );
+    s.escrow.accept_stream_extension(&id, &s.freelancer);
+    assert_eq!(s.escrow.get_stream_extension(&id), None);
+
+    // Vested at acceptance is preserved; the Stream layout is unchanged except `end`.
+    assert_eq!(s.escrow.vested(&id), 40 * U);
+    assert_eq!(
+        s.escrow.get_stream(&id),
+        Stream {
+            start: 10_000,
+            end: 30_000,
+            withdrawn: 0,
+            stopped_at: None,
+        }
+    );
+    assert_eq!(
+        s.env.as_contract(&s.escrow.address, || {
+            s.env
+                .storage()
+                .persistent()
+                .get::<_, StreamBaseline>(&DataKey::StreamBaseline(id))
+        }),
+        Some(StreamBaseline {
+            vested_at_accept: 40 * U,
+            accepted_at: 14_000,
+        })
+    );
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Funded);
+    assert_eq!(c.total_amount, 100 * U);
+    assert_eq!(c.milestones.get(0).unwrap().amount, 100 * U);
+    check_invariants(&c);
+
+    // Remaining 60 * U vests linearly from 14_000 to 30_000.
+    at_time(&s.env, 22_000);
+    assert_eq!(s.escrow.vested(&id), 70 * U);
+    at_time(&s.env, 29_999);
+    assert_eq!(s.escrow.vested(&id), 100 * U - 60 * U / 16_000);
+    at_time(&s.env, 30_000);
+    assert_eq!(s.escrow.vested(&id), 100 * U);
+    assert_eq!(s.escrow.withdraw_vested(&id), 100 * U);
+    assert_eq!(s.token.balance(&s.freelancer), 100 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Completed);
+    check_invariants(&c);
+}
+
+#[test]
+fn stream_extension_grows_amount_requires_top_up() {
+    let s = setup();
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &10_000,
+        &20_000,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 14_000);
+    assert_eq!(s.escrow.withdraw_vested(&id), 40 * U);
+
+    // Either party may propose; the other must accept.
+    s.escrow.propose_stream_extension(&id, &s.freelancer, &(200 * U), &30_000);
+    s.escrow.accept_stream_extension(&id, &s.client);
+
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Created);
+    assert_eq!(c.total_amount, 200 * U);
+    assert_eq!(c.funded_amount, 100 * U);
+    assert_eq!(c.released_amount, 40 * U);
+    assert_eq!(c.milestones.get(0).unwrap().amount, 200 * U);
+    assert_eq!(s.escrow.get_stream(&id).end, 30_000);
+    assert_eq!(s.escrow.vested(&id), 40 * U);
+    check_invariants(&c);
+    // Liability tracks actual deposits, not the enlarged total.
+    assert_eq!(escrow_liability(&s), 60 * U);
+    assert_eq!(
+        s.escrow.try_withdraw_vested(&id),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(s.escrow.try_stop_stream(&id), Err(Ok(EscrowError::InvalidStatus)));
+
+    // Top up to resume withdrawals and vest the new remainder linearly.
+    s.escrow.deposit_funds(&id, &(100 * U));
+    assert_eq!(s.escrow.get_contract(&id).status, ContractStatus::Funded);
+    assert_eq!(escrow_liability(&s), 160 * U);
+    assert_eq!(s.escrow.vested(&id), 40 * U);
+    at_time(&s.env, 22_000);
+    assert_eq!(s.escrow.vested(&id), 120 * U);
+    assert_eq!(s.escrow.withdraw_vested(&id), 80 * U);
+    at_time(&s.env, 30_000);
+    assert_eq!(s.escrow.vested(&id), 200 * U);
+    assert_eq!(s.escrow.withdraw_vested(&id), 80 * U);
+    assert_eq!(s.token.balance(&s.freelancer), 200 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(escrow_liability(&s), 0);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Completed);
+    check_invariants(&c);
+}
+
+#[test]
+fn stream_extension_rejects_invalid_schedule_and_amount() {
+    let s = setup();
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &8_000,
+        &12_000,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 11_500);
+
+    for (amount, end) in [
+        (100 * U, 12_000),                       // not > end
+        (100 * U, 11_500),                       // not > now
+        (100 * U, 11_500 + MIN_STREAM_SECS - 1), // duration < 1 hour
+        (100 * U - 1, 20_000),                   // amount shrinks
+        (MAX_ESCROW_TOTAL + 1, 20_000),          // above cap
+    ] {
+        assert_eq!(
+            s.escrow.try_propose_stream_extension(&id, &s.client, &amount, &end),
+            Err(Ok(if amount != 100 * U {
+                EscrowError::InvalidAmount
+            } else {
+                EscrowError::InvalidSchedule
+            }))
+        );
+    }
+
+    // Valid when proposed, stale by the time it is accepted.
+    s.escrow.propose_stream_extension(&id, &s.client, &(100 * U), &20_000);
+    at_time(&s.env, 20_000);
+    assert_eq!(
+        s.escrow.try_accept_stream_extension(&id, &s.freelancer),
+        Err(Ok(EscrowError::InvalidSchedule))
+    );
+}
+
+#[test]
+fn stream_extension_rejects_unauthorized_self_accept_and_bad_state() {
+    let s = setup();
+    let outsider = Address::generate(&s.env);
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &10_000,
+        &20_000,
+    );
+    // Unfunded stream is not eligible.
+    assert_eq!(
+        s.escrow.try_propose_stream_extension(&id, &s.client, &(100 * U), &30_000),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 14_000);
+
+    assert_eq!(
+        s.escrow.try_propose_stream_extension(&id, &outsider, &(100 * U), &30_000),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        s.escrow.try_accept_stream_extension(&id, &s.freelancer),
+        Err(Ok(EscrowError::SettlementMismatch))
+    );
+    // Self-acceptance is rejected.
+    s.escrow.propose_stream_extension(&id, &s.client, &(100 * U), &30_000);
+    assert_eq!(
+        s.escrow.try_accept_stream_extension(&id, &s.client),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        s.escrow.try_accept_stream_extension(&id, &outsider),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    // Frozen streams reject both steps.
+    s.escrow.freeze_escrow(&id, &symbol_short!("hold"));
+    assert_eq!(
+        s.escrow.try_propose_stream_extension(&id, &s.freelancer, &(100 * U), &31_000),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+    assert_eq!(
+        s.escrow.try_accept_stream_extension(&id, &s.freelancer),
+        Err(Ok(EscrowError::EscrowFrozen))
+    );
+    s.escrow.unfreeze_escrow(&id);
+    // PAUSE_CREATE gates both steps.
+    s.escrow.set_pause_flags(&s.admin, &PAUSE_CREATE);
+    assert_eq!(
+        s.escrow.try_propose_stream_extension(&id, &s.freelancer, &(100 * U), &31_000),
+        Err(Ok(EscrowError::Paused))
+    );
+    assert_eq!(
+        s.escrow.try_accept_stream_extension(&id, &s.freelancer),
+        Err(Ok(EscrowError::Paused))
+    );
+    s.escrow.set_pause_flags(&s.admin, &0);
+
+    // Stopped streams reject both steps.
+    s.escrow.stop_stream(&id);
+    assert_eq!(
+        s.escrow.try_propose_stream_extension(&id, &s.client, &(100 * U), &31_000),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_accept_stream_extension(&id, &s.freelancer),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+
+    // Disputed streams reject both steps, even with a pending proposal.
+    let disputed = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &10_000,
+        &20_000,
+    );
+    s.escrow.deposit_funds(&disputed, &(100 * U));
+    s.escrow.propose_stream_extension(&disputed, &s.client, &(100 * U), &30_000);
+    open_dispute_bonded(&s, &disputed, &s.client);
+    assert_eq!(
+        s.escrow.try_propose_stream_extension(&disputed, &s.client, &(100 * U), &30_000),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        s.escrow.try_accept_stream_extension(&disputed, &s.freelancer),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+
+    // Non-stream escrows have no stream entry.
+    let plain = s.escrow.create_contract(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &vec![&s.env, 100 * U],
+    );
+    assert_eq!(
+        s.escrow.try_propose_stream_extension(&plain, &s.client, &(100 * U), &30_000),
+        Err(Ok(EscrowError::ContractNotFound))
+    );
+}
+
+#[test]
+fn stream_extension_sequential_extensions_and_stop_stream_math() {
+    let s = setup();
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &10_000,
+        &20_000,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+
+    // First extension: 100 -> 200, end 20_000 -> 30_000 at t=12_000 (20% vested).
+    at_time(&s.env, 12_000);
+    s.escrow.propose_stream_extension(&id, &s.client, &(200 * U), &30_000);
+    s.escrow.accept_stream_extension(&id, &s.freelancer);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    assert_eq!(s.escrow.vested(&id), 20 * U);
+
+    // At t=20_000: 20 + 180 * 8_000/18_000 = 100 * U.
+    at_time(&s.env, 20_000);
+    assert_eq!(s.escrow.vested(&id), 100 * U);
+
+    // Second extension: 200 -> 300, end 30_000 -> 40_000.
+    s.escrow.propose_stream_extension(&id, &s.freelancer, &(300 * U), &40_000);
+    s.escrow.accept_stream_extension(&id, &s.client);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    assert_eq!(s.escrow.vested(&id), 100 * U);
+
+    // At t=30_000: 100 + 200 * 10_000/20_000 = 200 * U.
+    at_time(&s.env, 30_000);
+    assert_eq!(s.escrow.vested(&id), 200 * U);
+    s.escrow.stop_stream(&id);
+    assert_eq!(s.token.balance(&s.freelancer), 200 * U);
+    assert_eq!(s.token.balance(&s.client), 800 * U);
+    assert_eq!(s.token.balance(&s.escrow.address), 0);
+    assert_eq!(escrow_liability(&s), 0);
+    let c = s.escrow.get_contract(&id);
+    assert_eq!(c.status, ContractStatus::Cancelled);
+    assert_eq!(c.refunded_amount, 100 * U);
+    check_invariants(&c);
+    at_time(&s.env, 40_000);
+    assert_eq!(s.escrow.vested(&id), 200 * U); // frozen at stop time
+}
+
+#[test]
+fn stream_extension_compaction_removes_side_keys() {
+    let s = setup();
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &10_000,
+        &20_000,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 14_000);
+    s.escrow.propose_stream_extension(&id, &s.client, &(200 * U), &30_000);
+    s.escrow.accept_stream_extension(&id, &s.freelancer);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    // Leave a pending proposal so both side keys exist.
+    s.escrow.propose_stream_extension(&id, &s.client, &(300 * U), &40_000);
+
+    let proposal_key = DataKey::StreamExtension(id);
+    let baseline_key = DataKey::StreamBaseline(id);
+    s.escrow.stop_stream(&id);
+    assert!(s.env.as_contract(&s.escrow.address, || {
+        s.env.storage().persistent().has(&proposal_key)
+            && s.env.storage().persistent().has(&baseline_key)
+    }));
+    s.escrow.compact_escrow(&id);
+    assert!(!s.env.as_contract(&s.escrow.address, || {
+        s.env.storage().persistent().has(&proposal_key)
+            || s.env.storage().persistent().has(&baseline_key)
+    }));
+}
+
+#[test]
+fn stream_extension_ttl_extends_side_keys() {
+    let s = setup();
+    let id = s.escrow.create_stream(
+        &s.client,
+        &s.freelancer,
+        &s.token.address,
+        &(100 * U),
+        &10_000,
+        &20_000,
+    );
+    s.escrow.deposit_funds(&id, &(100 * U));
+    at_time(&s.env, 14_000);
+    s.escrow.propose_stream_extension(&id, &s.client, &(200 * U), &30_000);
+    s.escrow.accept_stream_extension(&id, &s.freelancer);
+    s.escrow.deposit_funds(&id, &(100 * U));
+    s.escrow.propose_stream_extension(&id, &s.client, &(300 * U), &40_000);
+
+    let proposal_key = DataKey::StreamExtension(id);
+    let baseline_key = DataKey::StreamBaseline(id);
+    s.env.ledger().set_sequence_number(QUIET);
+    assert!(persistent_ttl(&s, &proposal_key) < PERSISTENT_TTL_THRESHOLD);
+    assert!(persistent_ttl(&s, &baseline_key) < PERSISTENT_TTL_THRESHOLD);
+    s.escrow.extend_escrow_ttl(&id);
+    assert_eq!(persistent_ttl(&s, &proposal_key), PERSISTENT_TTL_EXTEND);
+    assert_eq!(persistent_ttl(&s, &baseline_key), PERSISTENT_TTL_EXTEND);
+}
+
 #[test]
 fn vesting_math_is_overflow_safe() {
     let env = Env::default();
@@ -9480,7 +9868,9 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::AllowlistEnabled
         | DataKey::OpenCount(_)
         | DataKey::MaxOpenEscrows
-        | DataKey::Evidence(_) => {}
+        | DataKey::Evidence(_)
+        | DataKey::StreamExtension(_)
+        | DataKey::StreamBaseline(_) => {}
     }
 }
 
@@ -9547,6 +9937,8 @@ fn golden_datakey_xdr_vectors() {
         ("DataKey::Stream", DataKey::Stream(1), "AAAAEAAAAAEAAAACAAAADwAAAAZTdHJlYW0AAAAAAAUAAAAAAAAAAQ=="),
         ("DataKey::Amendment", DataKey::Amendment(1), "AAAAEAAAAAEAAAACAAAADwAAAAlBbWVuZG1lbnQAAAAAAAAFAAAAAAAAAAE="),
         ("DataKey::AmendNonce", DataKey::AmendNonce(1), "AAAAEAAAAAEAAAACAAAADwAAAApBbWVuZE5vbmNlAAAAAAAFAAAAAAAAAAE="),
+        ("DataKey::StreamExtension", DataKey::StreamExtension(1), "AAAAEAAAAAEAAAACAAAADwAAAA9TdHJlYW1FeHRlbnNpb24AAAAABQAAAAAAAAAB"),
+        ("DataKey::StreamBaseline", DataKey::StreamBaseline(1), "AAAAEAAAAAEAAAACAAAADwAAAA5TdHJlYW1CYXNlbGluZQAAAAAABQAAAAAAAAAB"),
     ];
 
     for (name, key, expected) in vectors {
@@ -9659,6 +10051,27 @@ fn golden_storage_types_xdr_vectors() {
         "Amendment",
         amendment,
         "AAAAEQAAAAEAAAADAAAADwAAAAtuZXdfYW1vdW50cwAAAAAQAAAAAQAAAAIAAAAKAAAAAAAAAAAAAAAACPDRgAAAAAoAAAAAAAAAAAAAAAAI8NGAAAAADwAAAAVub25jZQAAAAAAAAMAAAABAAAADwAAAAhwcm9wb3NlcgAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    );
+
+    assert_golden_xdr(
+        &env,
+        "StreamExtension",
+        StreamExtension {
+            proposer: client.clone(),
+            new_amount: 150_000_000,
+            new_end: 1_700_086_400,
+        },
+        "AAAAEQAAAAEAAAADAAAADwAAAApuZXdfYW1vdW50AAAAAAAKAAAAAAAAAAAAAAAACPDRgAAAAA8AAAAHbmV3X2VuZAAAAAAFAAAAAGVVQoAAAAAPAAAACHByb3Bvc2VyAAAAEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    );
+
+    assert_golden_xdr(
+        &env,
+        "StreamBaseline",
+        StreamBaseline {
+            vested_at_accept: 50_000_000,
+            accepted_at: 1_700_000_000,
+        },
+        "AAAAEQAAAAEAAAACAAAADwAAAAthY2NlcHRlZF9hdAAAAAAFAAAAAGVT8QAAAAAPAAAAEHZlc3RlZF9hdF9hY2NlcHQAAAAKAAAAAAAAAAAAAAAAAvrwgA==",
     );
 
     let settlement = SettlementProposal {

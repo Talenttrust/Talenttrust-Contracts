@@ -94,7 +94,7 @@ per-escrow keep-alive. It bumps, whenever present:
   `ClosedAt`, `Sequential`, `Terms`, `MilestoneSpecs`, `DisputeBond`,
   `Settlement`, `ReviewWindow`, `EscrowFee`, `Bonus`, `Votes`, `ChangeOrder`,
   `Resigned`, `Rating`, `RatingWeight`, `ClientRated`, `Stream`, `Amendment`,
-  `AmendNonce`;
+  `AmendNonce`, `StreamExtension`, `StreamBaseline`;
 - per-milestone entries for each milestone index `i`: `Submitted(id, i)`,
   `Delivery(id, i)`, `MilestonePaid(id, i)`;
 - and finally the contract instance.
