@@ -477,6 +477,46 @@ The timeout exit deliberately ignores both `require_not_frozen` and the pause ga
 
 The split goes through `settle`, so afterwards `released_amount == funded_amount`, the token liability counter drops by the held balance and the bond, the contract's balance for that escrow returns to zero, and `check_invariants` holds.
 
+## Dispute Reason Codes
+
+Parties can optionally attach a structured reason code when opening a dispute so resolvers, panel members, and off-chain analytics can categorize disputes by cause.
+
+### `open_dispute_with_reason(id, caller, reason)`
+
+```rust
+pub fn open_dispute_with_reason(
+    env: Env,
+    id: u64,
+    caller: Address,
+    reason: Symbol,
+) -> Result<(), EscrowError>
+```
+
+- Performs the exact same authorization, state, bond, and accounting checks as `open_dispute(id, caller)`.
+- Stores `reason` in persistent storage under `DataKey::DisputeReason(id)` (TTL-extended on write and refreshed by `extend_escrow_ttl`).
+- Emits the standard `(1, "dispute", id) -> DisputeEvent` (layout unchanged) **and** a versioned `(1, "d_reason", id) -> DisputeReasonEvent { opener, reason }` event.
+- Plain `open_dispute(id, caller)` keeps its existing signature, stores no `DisputeReason`, and does not emit a `d_reason` event.
+- `DataKey::DisputeReason(id)` is cleared when the dispute is settled (`settle`) and during `compact_escrow`.
+
+### `get_dispute_reason(id)`
+
+```rust
+pub fn get_dispute_reason(env: Env, id: u64) -> Option<Symbol>
+```
+
+Returns `Some(reason)` while a dispute opened with `open_dispute_with_reason` is active, or `None` if no reason was recorded or the dispute has been settled.
+
+### Recommended Reason Codes
+
+`reason` accepts any Soroban `Symbol`; the standard reason codes are:
+
+| Code | Meaning |
+| --- | --- |
+| `non_delivery` | Freelancer did not deliver the agreed work |
+| `quality` | Delivered work does not meet agreed quality standards |
+| `scope` | Disagreement over project or milestone scope |
+| `non_payment` | Client refused to approve or release payment for completed work |
+
 ## FAQ
 
 ### Q: Can a contract be disputed after completion?

@@ -36,8 +36,11 @@ or `Cancelled`.
 | `remaining_to_fund` | `i128` | `total_amount - funded_amount`; this can be nonzero after a refund even for a terminal escrow. |
 | `milestones_total` | `u32` | Number of milestones. |
 | `milestones_released` | `u32` | Number whose `released` flag is true. |
-| `next_unreleased` | `Option<u32>` | Zero-based index of the first milestone whose `released` flag is false, or `None` when all are released. |
+| `milestones_reclaimed` | `u32` | Number of unreleased milestones the client reclaimed via `reclaim_overdue`. |
+| `milestones_submitted` | `u32` | Number of unreleased milestones currently submitted and awaiting release or claim. |
+| `next_unreleased` | `Option<u32>` | Zero-based index of the first milestone whose `released` flag is false, or `None` when all are released. Reclaimed and submitted milestones have `released == false`, so they can still be reported here. |
 | `next_release_affordable` | `bool` | Whether `held >= amount` for that first unreleased milestone; false when none exists. This is a balance comparison, not permission to release: status, auth, pause, freeze and other checks still apply. |
+| `committed` | `i128` | Unpaid amount backing submitted milestones, capped at `held`. This is the amount `cancel_contract` would keep; submitted funds are never refunded by a cancel. |
 
 These formulas follow `summarize`; do not infer net paid amounts or release
 eligibility from milestone flags alone. In particular, partial releases do not
