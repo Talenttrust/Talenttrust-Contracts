@@ -771,6 +771,16 @@ pub struct MilestoneReclaimedEvent {
     pub refund: i128,
 }
 
+/// Returns whether every milestone has reached a terminal settlement state.
+/// Reclaimed milestones are settled even though they are intentionally not
+/// marked as released, so completion checks must include both paths.
+fn all_milestones_settled(env: &Env, id: u64, milestones: &Vec<Milestone>) -> bool {
+    milestones
+        .iter()
+        .enumerate()
+        .all(|(index, milestone)| milestone.released || is_reclaimed(env, id, index as u32))
+}
+
 /// `(1, "payout", id)` — the freelancer redirected the payout address.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1962,7 +1972,7 @@ fn pay_milestone(env: &Env, c: &mut EscrowContract, index: u32) -> Result<(), Es
     env.storage()
         .persistent()
         .remove(&DataKey::Approvals(id, index));
-    let completed = c.milestones.iter().all(|x| x.released);
+    let completed = all_milestones_settled(env, id, &c.milestones);
     if completed {
         transition(c, ContractStatus::Completed)?;
         record_closed_at(env, c);
@@ -2902,7 +2912,7 @@ fn finalize_payout(
     paid: i128,
     allow_complete: bool,
 ) -> Result<bool, EscrowError> {
-    let completed = allow_complete && c.milestones.iter().all(|m| m.released);
+    let completed = allow_complete && all_milestones_settled(env, id, &c.milestones);
     if completed {
         c.status = ContractStatus::Completed;
         record_closed_at(env, c);
@@ -5261,7 +5271,7 @@ Ok(())
         // Completion check: the escrow closes only once every milestone is
         // settled (an open milestone dispute always blocks its own milestone).
         let mut completed = false;
-        if c.status == ContractStatus::Funded && c.milestones.iter().all(|x| x.released) {
+        if c.status == ContractStatus::Funded && all_milestones_settled(&env, id, &c.milestones) {
             transition(&mut c, ContractStatus::Completed)?;
             record_closed_at(&env, &c);
             completed = true;
@@ -7279,7 +7289,7 @@ Ok(())
         } else if c.status == ContractStatus::Created {
             transition(&mut c, ContractStatus::Funded)?;
         }
-        if c.milestones.iter().all(|m| m.released) {
+        if all_milestones_settled(&env, id, &c.milestones) {
             transition(&mut c, ContractStatus::Completed)?;
             record_closed_at(&env, &c);
         }
