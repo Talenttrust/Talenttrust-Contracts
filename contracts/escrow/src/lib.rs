@@ -3620,8 +3620,9 @@ impl Escrow {
 
     /// Client commits optional per-milestone due dates (ledger timestamps).
     /// `dates` is either empty (clears any deadlines) or exactly one strictly
-    /// increasing date per milestone, else `InvalidMetadata`. Only while
-    /// `Created` with nothing deposited; frozen afterwards (`InvalidStatus`).
+    /// increasing date per milestone with the first date strictly after the
+    /// current ledger timestamp, else `InvalidMetadata`. Only while `Created`
+    /// with nothing deposited; frozen afterwards (`InvalidStatus`).
     /// Emits `("m_due", id) -> dates`.
     pub fn set_milestone_due(env: Env, id: u64, dates: Vec<u64>) -> Result<(), EscrowError> {
         require_not_paused(&env, PAUSE_CREATE)?;
@@ -3635,14 +3636,12 @@ impl Escrow {
         if n != 0 && n != c.milestones.len() {
             return Err(EscrowError::InvalidMetadata);
         }
-        let mut previous: Option<u64> = None;
+        let mut previous = env.ledger().timestamp();
         for due in dates.iter() {
-            if let Some(prev) = previous {
-                if due <= prev {
-                    return Err(EscrowError::InvalidMetadata);
-                }
+            if due <= previous {
+                return Err(EscrowError::InvalidMetadata);
             }
-            previous = Some(due);
+            previous = due;
         }
         let key = DataKey::MilestoneDue(id);
         env.storage().persistent().set(&key, &dates);

@@ -10040,6 +10040,36 @@ fn milestone_due_dates_require_increasing_and_matching_length() {
 }
 
 #[test]
+fn milestone_due_rejects_past_and_now_boundary() {
+    let s = setup();
+    let id = two_milestone_escrow(&s);
+    at_time(&s.env, 5_000);
+
+    // Strictly in the past is rejected.
+    assert_eq!(
+        s.escrow
+            .try_set_milestone_due(&id, &vec![&s.env, 1u64, 2u64]),
+        Err(Ok(EscrowError::InvalidMetadata))
+    );
+    // Equal to `now` is rejected.
+    assert_eq!(
+        s.escrow
+            .try_set_milestone_due(&id, &vec![&s.env, 5_000u64, 6_000u64]),
+        Err(Ok(EscrowError::InvalidMetadata))
+    );
+    // `now + 1` is accepted.
+    s.escrow
+        .set_milestone_due(&id, &vec![&s.env, 5_001u64, 5_002u64]);
+    assert_eq!(s.escrow.get_milestone_due(&id, &0), Some(5_001));
+    assert_eq!(s.escrow.get_milestone_due(&id, &1), Some(5_002));
+
+    // Clearing with an empty vector still works even when ledger time is non-zero.
+    s.escrow.set_milestone_due(&id, &Vec::new(&s.env));
+    assert_eq!(s.escrow.get_milestone_due(&id, &0), None);
+    assert_eq!(s.escrow.get_milestone_due(&id, &1), None);
+}
+
+#[test]
 fn milestone_due_writes_are_client_only() {
     let s = setup();
     let id = two_milestone_escrow(&s);

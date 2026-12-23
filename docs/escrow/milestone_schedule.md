@@ -26,7 +26,8 @@ The client commits optional deadlines for the escrow's milestones.
   `set_terms`); afterwards `InvalidStatus`.
 - `dates` is either empty (clears any deadlines) or exactly one entry per
   milestone; any other length fails with `InvalidMetadata`.
-- Dates must be strictly increasing (`d[i + 1] > d[i]`), else `InvalidMetadata`.
+- Dates must be strictly in the future and strictly increasing
+  (`d[0] > env.ledger().timestamp()`, `d[i + 1] > d[i]`), else `InvalidMetadata`.
 - Gated by the `PAUSE_CREATE` pause category and `require_not_frozen`.
 - Emits `("m_due", id) -> dates`.
 
