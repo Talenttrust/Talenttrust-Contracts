@@ -1,8 +1,9 @@
 # Settlement Storage Layout and TTL Policy
 
 This document describes the persistent storage layout for settlement-related state
-in the TalentTrust Escrow contract: the bound token address, the protocol fee
-configuration, and the accumulated fee balance.
+in the TalentTrust Escrow contract: the per-escrow token address, per-token liability
+accounting, the optional token allowlist, the protocol fee configuration, and the
+accumulated fee balance.
 
 **Source of truth:** [`contracts/escrow/src/types.rs`](../../contracts/escrow/src/types.rs)
 (DataKey enum), [`contracts/escrow/src/lib.rs`](../../contracts/escrow/src/lib.rs)
@@ -18,28 +19,45 @@ configuration, and the accumulated fee balance.
 
 ## Keys, Types, and Access Patterns
 
-### `DataKey::SettlementToken`
+### Per-Escrow Token (`EscrowContract.token`)
+
+There is **no contract-wide settlement token key**. The token address is a field of each
+stored escrow record (`DataKey::Contract(id)` / `DataKey::ContractV(id)`), chosen by the
+escrow creator at creation time and passed as the `token: Address` argument to
+`create_contract`, `create_contract_with_review`, `create_contract_sequential`,
+`create_and_fund`, or `create_stream`.
+
+Every fund-moving entrypoint loads the escrow via the internal `load` helper and reads
+`escrow.token` from that record; missing escrow ids fail with `ContractNotFound` (or
+`EscrowCompacted` for compacted records). Transfers use the internal `transfer_checked`
+helper, which compares the contract's token balance before and after the transfer and
+returns `EscrowError::TransferAmountMismatch` unless the delta equals the requested amount.
+
+### `DataKey::Liability(token: Address)`
 
 | Property | Value |
 |---|---|
-| **Key** | `DataKey::SettlementToken` (bare enum variant, no payload) |
-| **Type** | `Address` |
+| **Key** | `DataKey::Liability(token)` — per-token payload |
+| **Type** | `i128` |
 | **Storage class** | `persistent()` |
-| **Written by** | `bind_settlement_token` — write-once, rejected after first bind |
-| **Read by** | `deposit_funds`, `release_milestone`, `cancel_contract`, `refund_unreleased_milestones`, `withdraw_protocol_fees`, `get_settlement_token`, `is_settlement_token_bound` |
-| **TTL bump on write** | None — default Soroban persistent TTL applies |
-| **TTL bump on read** | None — key is never explicitly extended |
+| **Written by** | internal `set_liability` (via `add_liability` / `sub_liability`) on every deposit, release, refund, and claimable-balance movement |
+| **Read by** | `get_liability(token)`, `sweep_surplus(token, to)`, `assert_solvent` (test/debug only), and the liability helpers |
+| **TTL bump on write** | Yes — `set_liability` extends TTL (`PERSISTENT_TTL_THRESHOLD`, `PERSISTENT_TTL_EXTEND`) |
+| **TTL bump on read** | None (reads return `0` when unset) |
 
-Reads go through a shared internal helper:
+### `DataKey::AllowedToken(token: Address)` and `DataKey::AllowlistEnabled`
 
-```rust
-pub(crate) fn read_settlement_token(env: &Env) -> Option<Address> {
-    env.storage().persistent().get(&DataKey::SettlementToken)
-}
-```
+| Property | Value |
+|---|---|
+| **Key** | `DataKey::AllowedToken(token)` (persistent), `DataKey::AllowlistEnabled` (instance) |
+| **Type** | `bool` / `bool` |
+| **Written by** | `set_token_allowed(token, allowed)` (admin-only; extends TTL, rejects the escrow contract's own address with `InvalidParties`), `set_allowlist_enabled(enabled)` (admin-only; bumps instance TTL) |
+| **Read by** | `is_token_allowed(token)`, `is_allowlist_enabled()`, and `build_escrow` on all creation paths |
+| **Defaults** | `false` (token not allowlisted; allowlist disabled) |
 
-If the key is absent at call time (never bound or evicted), fund-moving
-entrypoints panic with `Error::SettlementTokenNotConfigured`.
+When allowlist enforcement is enabled, `build_escrow` rejects unlisted tokens with
+`EscrowError::InvalidParties`. Removing a token from the allowlist affects only new
+escrows; existing escrows keep settling with their stored token.
 
 ### `DataKey::ProtocolFeeBps`
 
@@ -108,7 +126,7 @@ withdrawal. Admin rotation follows a two-step timelock pattern.
 
 ### Persistent keys without explicit TTL management
 
-`SettlementToken`, `ProtocolFeeBps`, `NextContractId`, `Initialized`, `Paused`,
+`ProtocolFeeBps`, `NextContractId`, `Initialized`, `Paused`,
 `Emergency`, `Admin`, `GovernedParameters`, and `ReadinessChecklist` are
 written with `env.storage().persistent().set(...)` and **never** have their TTL
 explicitly extended on read or write (except `NextContractId` which is extended
@@ -116,11 +134,10 @@ via `extend_next_contract_id_ttl`).
 
 These keys depend on Soroban's default persistent-entry TTL. If the contract
 goes unused for longer than that default TTL, these entries could be evicted,
-making the contract inoperable until the admin rebinds them.
+making the corresponding configuration unreadable until it is re-written.
 
 | Key | Bump on write | Bump on read |
 |---|---|---|
-| `SettlementToken` | — | — |
 | `ProtocolFeeBps` | — | — |
 | `AccumulatedProtocolFees` | Only in `withdraw_protocol_fees` | — |
 | `Admin` | — | — |
@@ -132,7 +149,9 @@ making the contract inoperable until the admin rebinds them.
 `Contract(id)` and its paired milestone vector `(Contract(id), "milestones")` are
 explicitly managed via `extend_contract_ttl` and `extend_milestone_ttl` (30-day
 TTL, 7-day bump threshold). `NextContractId` is extended via
-`extend_next_contract_id_ttl` on every `create_contract` call.
+`extend_next_contract_id_ttl` on every `create_contract` call. `Liability(token)`
+and `AllowedToken(token)` are extended by `set_liability` and `set_token_allowed`
+respectively on every write.
 
 See [`ttl.rs`](../../contracts/escrow/src/ttl.rs) for the full set of TTL
 constants and helpers.
@@ -145,31 +164,37 @@ fixed TTL — see [`storage-ttl.md`](./storage-ttl.md).
 
 ---
 
-## Cross-Reference: Settlement Token Read Paths
+## Cross-Reference: Per-Escrow Token Usage
 
-Every entrypoint that moves funds reads the settlement token at call time:
+Every entrypoint that moves funds resolves the token from the escrow record it loads
+(`escrow.token`), never from a contract-wide key, and transfers through `transfer_checked`:
 
-| Entrypoint | How it reads | What happens if absent |
+| Entrypoint | Token source | Transfer path |
 |---|---|---|
-| `deposit_funds` | `read_settlement_token` → `unwrap_or_else(panic)` | `SettlementTokenNotConfigured` |
-| `release_milestone` | `read_settlement_token` → `unwrap_or_else(panic)` | `SettlementTokenNotConfigured` |
-| `refund_unreleased_milestones` | `read_settlement_token` → `unwrap_or_else(panic)` | `SettlementTokenNotConfigured` |
-| `cancel_contract` | `read_settlement_token` → `unwrap_or_else(panic)` | Falls back to `NotInitialized` |
-| `withdraw_protocol_fees` | `read_settlement_token` → `unwrap_or_else(panic)` | `SettlementTokenNotConfigured` |
-| `get_settlement_token` | `read_settlement_token` (returns `Option`) | Returns `None` |
-| `is_settlement_token_bound` | `read_settlement_token().is_some()` | Returns `false` |
+| `deposit_funds` / `deposit_from` | `escrow.token` | `transfer_checked` from funder to contract; increases `Liability(token)` |
+| `release_milestone` | `escrow.token` | `transfer_checked` contract → freelancer (net of protocol fee); decreases `Liability(token)` |
+| `withdraw_deposit` | `escrow.token` | `transfer_checked` contract → funder; decreases `Liability(token)` |
+| `cancel_contract` | `escrow.token` | internal `refund_funders` → `transfer_checked` to each funder's pro-rata share |
+| `reclaim_overdue` | `escrow.token` | internal `refund_funders` → `transfer_checked` to funders |
+| `expire_unfunded` | `escrow.token` | internal `refund_funders` → `transfer_checked` to funders |
+| `sweep_surplus(token, to)` | explicit `token` argument | `transfer_checked` of balance above `Liability(token)` |
+
+Each entrypoint first validates the escrow's status and the caller's role; a missing escrow
+id fails in `load` with `ContractNotFound` (or `EscrowCompacted`), and a balance-delta
+mismatch fails with `EscrowError::TransferAmountMismatch`.
 
 ---
 
 ## Eviction Risk and Remediation
 
-Because `SettlementToken`, `ProtocolFeeBps`, and `AccumulatedProtocolFees` are
-never explicitly TTL-bumped, they are at risk of eviction if the contract goes
-unused for an extended period (Soroban's default persistent TTL). The
-`AccumulatedProtocolFees` key is partially protected by the explicit bump in
-`withdraw_protocol_fees`, but the accrual path in `release_milestone` does not
-bump it.
+Because `ProtocolFeeBps` and `AccumulatedProtocolFees` are not always explicitly
+TTL-bumped (the accrual path in `release_milestone` uses a bare `set`), they are at risk of
+eviction if the contract goes unused for an extended period (Soroban's default persistent
+TTL). The `AccumulatedProtocolFees` key is partially protected by the explicit bump in
+`withdraw_protocol_fees`.
 
-A future improvement should add TTL extension to `read_settlement_token` and to
-the `AccumulatedProtocolFees` write in `release_milestone`, matching the pattern
-used by `withdraw_protocol_fees` and the contract/milestone helpers.
+A future improvement should add TTL extension to the `AccumulatedProtocolFees` write in
+`release_milestone`, matching the pattern used by `withdraw_protocol_fees` and the
+contract/milestone helpers. Per-escrow token addresses live inside the escrow records,
+which are covered by `extend_contract_ttl`, and `Liability(token)` / `AllowedToken(token)`
+are bumped on every write.

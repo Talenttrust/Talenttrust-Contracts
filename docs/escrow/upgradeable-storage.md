@@ -126,7 +126,7 @@ test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 ## Golden XDR Serialization Vectors Policy
 
-All persisted storage keys (`DataKey`) and stored contract types (`StoredEscrow::V1(EscrowContract)`, `EscrowReceipt`, `Panel`, `Stream`, `Amendment`, `SettlementProposal`, `PendingUpgrade`, `Reputation`, `WeightedReputation`, `Outcomes`, `RatingRecord`, `ContractStatus`, `Role`) are pinned to golden base64 XDR vectors in `contracts/escrow/src/test.rs`:
+All persisted storage keys (`DataKey`) and stored contract types (`StoredEscrow::V1(EscrowContract)`, `EscrowReceipt`, `Panel`, `Stream`, `Amendment`, `StreamExtension`, `StreamBaseline`, `SettlementProposal`, `PendingUpgrade`, `Reputation`, `WeightedReputation`, `Outcomes`, `RatingRecord`, `ContractStatus`, `Role`) are pinned to golden base64 XDR vectors in `contracts/escrow/src/test.rs`:
 
 - `golden_datakey_xdr_vectors` — pins every `DataKey` variant and enforces exhaustiveness via `assert_datakey_exhaustive`.
 - `golden_storage_types_xdr_vectors` — pins every persisted struct and enum using fixed addresses and deterministic values.
