@@ -1,560 +1,1333 @@
-# Escrow Contract ABI Reference
+# Escrow ABI reference
 
-This page is the single reference for the escrow contract's currently implemented public entrypoints. It is derived from the live Rust contract surface in [contracts/escrow/src/lib.rs](../../contracts/escrow/src/lib.rs), [contracts/escrow/src/governance.rs](../../contracts/escrow/src/governance.rs), [contracts/escrow/src/finalize.rs](../../contracts/escrow/src/finalize.rs), and [contracts/escrow/src/migration.rs](../../contracts/escrow/src/migration.rs).
+This reference lists the public functions in the `#[contractimpl] impl Escrow` block of [lib.rs](../../contracts/escrow/src/lib.rs). Signatures match that block. The coverage test in `contracts/escrow/src/test.rs` keeps the section names in sync.
 
-The list intentionally omits planned or reserved entrypoints that are not implemented in the current code.
+Signer, pause, error, and event notes describe checks and emissions visible in each entrypoint body; errors or events may also propagate through called helpers.
 
-## Legend
+### propose_party_change
 
-- Mutating: changes persistent state or emits events.
-- Read-only: does not mutate contract state.
-- Auth: indicates whether the caller must authorize the call.
-- Errors: the primary contract errors that can be raised by the current implementation.
+- Signature: `pub fn propose_party_change( env: Env, id: u64, current: Address, new_address: Address, ) -> Result<(), EscrowError>`
+- Required signer: `current` (`require_auth`)
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `Unauthorized`; called helpers may propagate additional variants.
+- Events: `party_p` topic
 
-## Public entrypoints
+### accept_party_change
+
+- Signature: `pub fn accept_party_change(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: `pending.new_address` (`require_auth`)
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ArithmeticOverflow`, `ChangeOrderNotFound`; called helpers may propagate additional variants.
+- Events: `party_a` topic
+
+### cancel_party_change
+
+- Signature: `pub fn cancel_party_change(env: Env, id: u64, current: Address) -> Result<(), EscrowError>`
+- Required signer: `current` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `ChangeOrderNotFound`, `InvalidStatus`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: `party_c` topic
+
+### get_pending_party_change
+
+- Signature: `pub fn get_pending_party_change(env: Env, id: u64) -> Option<PartyChange>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### __constructor
+
+- Signature: `pub fn __constructor(env: Env, admin: Address)`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: events::init
 
 ### initialize
 
-- Signature: `initialize(env: Env, admin: Address) -> bool`
-- Kind: Mutating
-- Auth: `admin.require_auth()`
-- Semantics: One-time initialization of the contract admin and readiness checklist. Stores next contract ID and the operational admin.
-- Events: `("init", "admin_set")`
-- Errors: `AlreadyInitialized`, `NotInitialized` (for helpers that depend on initialization)
+- Signature: `pub fn initialize(env: Env, admin: Address) -> Result<(), EscrowError>`
+- Required signer: `admin` (`require_auth`)
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `AlreadyInitialized`; called helpers may propagate additional variants.
+- Events: events::init
+
+### version
+
+- Signature: `pub fn version(env: Env) -> u32`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `NotInitialized`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
 
 ### get_admin
 
-- Signature: `get_admin(env: Env) -> Option<Address>`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the stored admin address, if any.
-- Events: None
-- Errors: None
-
-### get_bounds
-
-- Signature: `get_bounds(env: Env) -> ContractBounds`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the protocol-wide hard-coded bounds (max milestones, max single milestone amount, max total escrow amount, max fee bps) enforced by `create_contract` and other validation paths. These are compile-time constants — the return value never changes between calls on the same contract binary. Off-chain indexers and client applications should query this endpoint to discover the current limits without relying on hard-coded constants. The returned `ContractBounds` struct contains only limit fields — no per-contract participant or accounting data — so its schema version tracks the limits API only and is decoupled from the `ContractSummary` schema.
-- Events: None
-- Errors: None
-
-### get_mainnet_readiness_info
-
-- Signature: `get_mainnet_readiness_info(env: Env) -> ReadinessChecklist`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the persisted readiness checklist, defaulting to all flags false.
-- Events: None
-- Errors: None
-
-### create_contract
-
-- Signature: `create_contract(env: Env, client: Address, freelancer: Address, arbiter: Option<Address>, milestones: Vec<i128>, release_authorization: ReleaseAuthorization) -> u32`
-- Kind: Mutating
-- Auth: `client.require_auth()`
-- Semantics: Allocates a new escrow contract, validates participants and milestone inputs, and stores the initial contract record.
-- Events: `("created", contract_id)`
-- Errors: `InvalidParticipant` (or the canonical `InvalidParticipants` path in the underlying create logic), `EmptyMilestones`, `InvalidMilestoneAmount`, `InvalidDepositAmount` (in the current lifecycle flow), `InvalidState`, `InvalidArbiter`, `MissingArbiter`, `ContractIdCollision`, `ContractIdOverflow`, `NotInitialized` (when initialization is required by the surrounding security gate)
-
-### deposit_funds
-
-- Signature: `deposit_funds(env: Env, contract_id: u32, caller: Address, amount: i128) -> bool`
-- Kind: Mutating
-- Auth: `caller.require_auth()`
-- Semantics: Funds an existing escrow contract. The current implementation enforces positive amounts, caller identity, and the contract state machine before updating accounting.
-- Events: `("deposit", contract_id)` or equivalent lifecycle event emitted by the deposit module
-- Errors: `ContractNotFound`, `AmountMustBePositive`, `InvalidState`, `UnauthorizedRole`, `NotInitialized`, `InvalidDepositAmount`, `InsufficientFunds`
-
-### finalize_contract
-
-- Signature: `finalize_contract(env: Env, contract_id: u32, finalizer: Address) -> bool`
-- Kind: Mutating
-- Auth: `finalizer.require_auth()`
-- Semantics: Writes an immutable finalization record for a contract already in `Completed` or `Disputed` state. The close summary is fully validated before anything is written, so a rejected call leaves the contract unfinalized, mutable and retryable. Prevents later contract-specific mutations.
-- Events: `("finalized", contract_id)` with payload `(finalizer, timestamp, summary)`
-- Errors: `ContractPaused`, `EmergencyActive`, `ContractNotFound`, `AlreadyFinalized`, `UnauthorizedRole`, `InvalidStatusTransition`, `FinalizationStateIncomplete`, `AccountingInvariantViolated`, `PotentialOverflow`
-
-### get_finalization_record
-
-- Signature: `get_finalization_record(env: Env, contract_id: u32) -> Option<FinalizationRecord>`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the finalization record for a contract, if one exists.
-- Events: None
-- Errors: None
-
-### propose_client_migration
-
-- Signature: `propose_client_migration(env: Env, contract_id: u32, current_client: Address, new_client: Address) -> bool`
-- Kind: Mutating
-- Auth: `current_client.require_auth()`
-- Semantics: Creates a temporary pending migration proposal for the contract client. The proposal is stored with a TTL and may be accepted later.
-- Events: `("client_migration_proposed", contract_id)`
-- Errors: `ContractPaused`, `EmergencyActive`, `ContractNotFound`, `AlreadyFinalized`, `UnauthorizedRole`, `InvalidParticipant`, `InvalidState`, `InvalidStatusTransition`
-
-### accept_client_migration
-
-- Signature: `accept_client_migration(env: Env, contract_id: u32, new_client: Address) -> bool`
-- Kind: Mutating
-- Auth: `new_client.require_auth()`
-- Semantics: Accepts a pending client migration, replacing the stored client with the proposed client.
-- Events: `("client_migration_accepted", contract_id)`
-- Errors: `ContractPaused`, `EmergencyActive`, `ContractNotFound`, `AlreadyFinalized`, `UnauthorizedRole`, `InvalidState`, `InvalidStatusTransition`
-
-### has_pending_client_migration
-
-- Signature: `has_pending_client_migration(env: Env, contract_id: u32) -> bool`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns whether a live pending client migration exists for the contract.
-- Events: None
-- Errors: None
-
-### get_pending_client_migration
-
-- Signature: `get_pending_client_migration(env: Env, contract_id: u32) -> PendingClientMigration`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the pending migration payload for a contract, if present.
-- Events: None
-- Errors: `InvalidState` when no live pending proposal exists
-
-### approve_milestone_release
-
-- Signature: `approve_milestone_release(env: Env, contract_id: u32, caller: Address, milestone_index: u32) -> bool`
-- Kind: Mutating
-- Auth: `caller.require_auth()`
-- Semantics: Stores a milestone approval record for the caller. The approval is temporary and expires according to the configured TTL.
-- Events: `("mlstn_app", contract_id)` with `(milestone_index, caller, timestamp)`
-- Errors: `ContractNotFound`, `AlreadyFinalized`, `InvalidState`, `IndexOutOfBounds`, `AlreadyApproved`, `InsufficientApprovals`, `ApprovalExpired` (if the implementation surface uses it), `UnauthorizedRole`
-
-### revoke_milestone_approval
-
-- Signature: `revoke_milestone_approval(env: Env, contract_id: u32, caller: Address, milestone_index: u32) -> bool`
-- Kind: Mutating
-- Auth: `caller.require_auth()`
-- Semantics: Removes only the caller's approval from an unreleased milestone. Other participants' approvals remain; an empty record is removed.
-- Events: `("revoked",)` with `(contract_id, milestone_index, caller)`
-- Errors: `ContractPaused`, `EmergencyActive`, `AlreadyFinalized`, `ContractNotFound`, `IndexOutOfBounds`, `MilestoneAlreadyReleased`, `UnauthorizedRole`, `InsufficientApprovals`
-
-### release_milestone
-
-- Signature: `release_milestone(env: Env, contract_id: u32, caller: Address, milestone_index: u32) -> bool`
-- Kind: Mutating
-- Auth: `caller.require_auth()`
-- Semantics: Releases one milestone and transfers the escrowed funds to the freelancer (net of any configured protocol fee). The function clears approvals after a successful release and may complete the contract.
-- Events: `("mlstn_rls", contract_id)`, and `("ctrct_cmp", contract_id)` when the contract reaches `Completed`
-- Errors: `ContractNotFound`, `InvalidState`, `IndexOutOfBounds`, `MilestoneAlreadyReleased`, `AlreadyRefunded`, `InsufficientFunds`, `UnauthorizedRole`, `NotInitialized`, `ContractPaused`, `EmergencyActive`, `AlreadyFinalized`
-
-### release_milestone_with_version
-
-- Signature: `release_milestone_with_version(env: Env, contract_id: u32, caller: Address, milestone_index: u32, expected_version: u32) -> bool`
-- Kind: Mutating
-- Auth: `caller.require_auth()`
-- Semantics: Same release operation as `release_milestone`, but rejects with `StaleMilestoneVersion` unless the milestone's current optimistic version equals `expected_version`. The version increments atomically on successful release. Call `get_milestone_version` before the operation. The original entrypoint remains supported for existing clients.
-- Events: Same `mlstn_rls` and optional `ctrct_cmp` events as `release_milestone`.
-- Errors: Same as `release_milestone`, plus `StaleMilestoneVersion`.
-
-### release_batch_v
-
-- Signature: `release_batch_v(env: Env, contract_id: u32, caller: Address, milestone_indices: Vec<u32>, expected_versions: Vec<u32>) -> bool`
-- Kind: Mutating
-- Auth: `caller.require_auth()`
-- Semantics: Same all-or-nothing release as `release_milestone_batch`; `expected_versions` must have the same length and positional ordering as `milestone_indices`. Every version is validated before any state mutation or transfer. Each released milestone's version increments atomically. The original batch entrypoint remains supported.
-- Events: Same per-milestone `mlstn_rls` and optional `ctrct_cmp` events as `release_milestone_batch`.
-- Errors: Same as `release_milestone_batch`, plus `StaleMilestoneVersion` and `InvalidVersionCount`.
-
-### refund_unreleased_milestones
-
-- Signature: `refund_unreleased_milestones(env: Env, contract_id: u32, milestone_indices: Vec<u32>) -> i128`
-- Kind: Mutating
-- Auth: `contract.client.require_auth()`
-- Semantics: Refunds the requested unreleased milestones back to the client and updates the contract status when all remaining milestones are refunded or released.
-- Events: `("refunded", contract_id)`; settlement token transfer event
-- Errors: `EmptyRefundRequest`, `DuplicateMilestoneInRefund`, `ContractNotFound`, `InvalidState`, `IndexOutOfBounds`, `AlreadyReleased`, `AlreadyRefunded`, `InsufficientFunds`, `AlreadyFinalized`
-
-### refund_milestones_with_versions
-
-- Signature: `refund_milestones_with_versions(env: Env, contract_id: u32, milestone_indices: Vec<u32>, expected_versions: Vec<u32>) -> i128`
-- Kind: Mutating
-- Auth: Stored `contract.client.require_auth()`
-- Semantics: Same all-or-nothing refund as `refund_unreleased_milestones`; versions must align positionally with indices and every requested version is checked before transfer or state mutation. Each refunded milestone's version increments atomically. The original entrypoint remains supported.
-- Events: Same `refunded` and settlement token transfer events as `refund_unreleased_milestones`.
-- Errors: Same as `refund_unreleased_milestones`, plus `StaleMilestoneVersion` and `InvalidVersionCount`.
-
-### contract_exists
-
-- Signature: `contract_exists(env: Env, contract_id: u32) -> bool`
-- Kind: Read-only
-- Auth: None
-- Semantics: Checks whether a contract with the given ID exists in storage. Returns `true` if the contract record is present, `false` otherwise. This is a cheap, non-panicking existence probe suitable for indexers iterating over ID ranges. Unlike `get_contract`, this function does not panic with `ContractNotFound` for missing IDs.
-- Events: None
-- Errors: None
-- Security: This is a read-only operation that does **not** extend the contract's TTL. Probing for contract existence cannot be abused to keep entries alive.
-
-### get_next_contract_id
-
-- Signature: `get_next_contract_id(env: Env) -> u32`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the next contract ID to be allocated (the allocation high-water mark). Indexers can use this to determine the allocated ID range `[1, get_next_contract_id() - 1]` and safely probe for existing contracts using `contract_exists`.
-- Events: None
-- Errors: None
-- Security: This is a read-only operation that does not mutate contract state or extend TTL.
-
-### get_contract
-
-- Signature: `get_contract(env: Env, contract_id: u32) -> Contract`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the persisted contract record for the given ID.
-- Events: None
-- Errors: `ContractNotFound`
-
-### get_milestones
-
-- Signature: `get_milestones(env: Env, contract_id: u32) -> Vec<Milestone>`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the milestone list for the contract.
-- Events: None
-- Errors: `ContractNotFound`
-
-### get_milestone_version
-
-- Signature: `get_milestone_version(env: Env, contract_id: u32, milestone_index: u32) -> u32`
-- Kind: Read-only (extends the milestone TTL)
-- Auth: None
-- Semantics: Returns the current optimistic version for an existing milestone. Milestones with no transition metadata, including existing milestones created before this versioning path, return 0.
-- Events: None
-- Errors: `ContractNotFound`, `IndexOutOfBounds`
-
-### get_refundable_balance
-
-- Signature: `get_refundable_balance(env: Env, contract_id: u32) -> i128`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns `funded_amount - released_amount - refunded_amount` for the contract.
-- Events: None
-- Errors: `ContractNotFound`
-
-### get_milestone_approvals
-
-- Signature: `get_milestone_approvals(env: Env, contract_id: u32, milestone_index: u32) -> Option<MilestoneApprovals>`
-- Kind: Read query (touches temporary storage)
-- Auth: None
-- Semantics: Returns the approval state for a milestone, if it exists and has not expired. Successful reads renew the live temporary entry with `PENDING_APPROVAL_BUMP_THRESHOLD` / `PENDING_APPROVAL_TTL_LEDGERS`; missing or expired entries return `None` without creating state.
-- Events: None
-- Errors: None
-
-### pause
-
-- Signature: `pause(env: Env) -> bool`
-- Kind: Mutating
-- Auth: stored admin
-- Semantics: Sets the global pause flag.
-- Events: `("paused", timestamp)`
-- Errors: `NotInitialized`, `UnauthorizedRole`
-
-### unpause
-
-- Signature: `unpause(env: Env) -> bool`
-- Kind: Mutating
-- Auth: stored admin
-- Semantics: Clears the pause flag unless emergency mode is active.
-- Events: `("unpaused", timestamp)`
-- Errors: `NotInitialized`, `EmergencyActive`, `UnauthorizedRole`
-
-### is_paused
-
-- Signature: `is_paused(env: Env) -> bool`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the current pause flag.
-- Events: None
-- Errors: None
-
-### activate_emergency_pause
-
-- Signature: `activate_emergency_pause(env: Env) -> bool`
-- Kind: Mutating
-- Auth: stored admin
-- Semantics: Enables emergency pause mode and sets the paused flag.
-- Events: `("emergency", "activated")`
-- Errors: `NotInitialized`, `UnauthorizedRole`
-
-### resolve_emergency
-
-- Signature: `resolve_emergency(env: Env) -> bool`
-- Kind: Mutating
-- Auth: stored admin
-- Semantics: Clears emergency and paused flags.
-- Events: `("emergency", "resolved")`
-- Errors: `NotInitialized`, `UnauthorizedRole`
-
-### is_emergency
-
-- Signature: `is_emergency(env: Env) -> bool`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the current emergency flag.
-- Events: None
-- Errors: None
-
-### cancel_contract
-
-- Signature: `cancel_contract(env: Env, contract_id: u32, caller: Address) -> bool`
-- Kind: Mutating
-- Auth: `caller.require_auth()`
-- Semantics: Cancels an active contract when the caller is the stored client or freelancer and the contract is still cancellable.
-- Events: `("cancelled", contract_id)` via the shared status-change helper
-- Errors: `ContractPaused`, `EmergencyActive`, `ContractNotFound`, `UnauthorizedRole`, `InvalidState`, `AlreadyFinalized`
-
-### raise_dispute
-
-- Signature: `raise_dispute(env: Env, contract_id: u32, caller: Address) -> bool`
-- Kind: Mutating
-- Auth: `caller.require_auth()`
-- Semantics: Opens a dispute for a contract that has an assigned arbiter and is currently disputable.
-- Events: `("dispute", "opened")`
-- Errors: `ContractPaused`, `EmergencyActive`, `ContractNotFound`, `UnauthorizedRole`, `ArbiterRequired`, `InvalidState`, `AlreadyFinalized`
-
-### resolve_dispute
-
-- Signature: `resolve_dispute(env: Env, contract_id: u32, arbiter: Address, resolution: DisputeResolution) -> bool`
-- Kind: Mutating
-- Auth: `arbiter.require_auth()`
-- Semantics: Resolves an open dispute by applying the arbiter-selected settlement and updating the contract accounting.
-- Events: `("dispute", "resolved")`
-- Errors: `ContractPaused`, `EmergencyActive`, `ContractNotFound`, `UnauthorizedRole`, `InvalidStatusTransition`, `InvalidDisputeSplit`, `AccountingInvariantViolated`, `PotentialOverflow`, `AlreadyFinalized`
-
-### rollback_dispute
-
-- Signature: `rollback_dispute(env: Env, contract_id: u32) -> bool`
-- Kind: Mutating
-- Auth: Stored admin `require_auth()`
-- Semantics: Restores an unresolved dispute to its recorded `Funded` or `PartiallyFunded` status only when the contract and milestones are unchanged since the dispute opened. Refund, resolution, or finalization permanently closes the rollback window.
-- Events: `("rollback", contract_id)` with `(admin, Disputed, restored_status, timestamp)`
-- Errors: `ContractPaused`, `EmergencyActive`, `ContractNotFound`, `AlreadyFinalized`, `RollbackNotAllowed`, `RollbackStateChanged`
-
-### issue_reputation
-
-- Signature: `issue_reputation(env: Env, contract_id: u32, caller: Address, rating: u32, comment: String) -> bool`
-- Kind: Mutating
-- Auth: `caller.require_auth()`
-- Semantics: Issues reputation for a completed contract once. Updates the freelancer's aggregate reputation record and stores the provided comment.
-- Events: `rep_issd`; topics `(rep_issd, contract_id)`, data `(freelancer, rating, timestamp)`. Emitted once after successful issuance; rejected calls emit no issuance event.
-- Errors: `ContractNotFound`, `UnauthorizedRole`, `InvalidRating`, `EmptyComment`, `CommentTooLong`, `NotCompleted`, `ReputationAlreadyIssued`, `SelfRating`, `InvalidState`, `PotentialOverflow`
-
-### get_reputation_comment
-
-- Signature: `get_reputation_comment(env: Env, contract_id: u32) -> Option<String>`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the client-supplied comment for a contract, if reputation was issued.
-- Events: None
-- Errors: None
-
-### get_reputation
-
-- Signature: `get_reputation(env: Env, address: Address) -> Option<types::Reputation>`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the persisted reputation aggregate for the address, if one exists.
-- Events: None
-- Errors: None
-
-### get_average_rating
-
-- Signature: `get_average_rating(env: Env, address: Address) -> Option<i128>`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the average rating in basis points, or `None` if there is no completed-contract reputation record.
-- Events: None
-- Errors: None
-
-### get_pending_reputation_credits
-
-- Signature: `get_pending_reputation_credits(env: Env, address: Address) -> i128`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the pending reputation credits for the freelancer.
-- Events: None
-- Errors: None
-
-### get_reputations_page
-
-- Signature: `get_reputations_page(env: Env, start: u32, limit: u32) -> Vec<types::ReputationEntry>`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns a bounded, paginated slice over known reputation records. `start` is a zero-based offset into the reputations index and `limit` is capped by the pagination ceiling to control host cost. Returns an empty vector for missing index, out-of-range offsets, or `limit == 0`.
-- Events: None
-- Errors: None
-
-### submit_work_evidence
-
-- Signature: `submit_work_evidence(env: Env, contract_id: u32, caller: Address, milestone_index: u32, evidence: String) -> bool`
-- Kind: Mutating
-- Auth: `caller.require_auth()`
-- Semantics: Stores evidence for an unreleased milestone. Evidence is capped to 256 bytes.
-- Events: `("evidence", contract_id)`
-- Errors: `ContractPaused`, `EmergencyActive`, `ContractNotFound`, `AlreadyFinalized`, `UnauthorizedRole`, `InvalidState`, `IndexOutOfBounds`, `MilestoneAlreadyReleased`, `AlreadyRefunded`, `EvidenceTooLong`
-
-### get_work_evidence
-
-- Signature: `get_work_evidence(env: Env, contract_id: u32, milestone_index: u32) -> Option<String>`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the stored evidence for a milestone, if any.
-- Events: None
-- Errors: `ContractNotFound`
-
-### set_protocol_fee_bps
-
-- Signature: `set_protocol_fee_bps(env: Env, new_bps: u32) -> bool`
-- Kind: Mutating
-- Auth: stored admin
-- Semantics: Updates the configured protocol fee in basis points, capped at `10_000` (100%).
-- Events: `("protocol_fee_bps",)`
-- Errors: `NotInitialized`, `UnauthorizedRole`, `InvalidProtocolParameters`
-
-### get_protocol_fee_bps_view
-
-- Signature: `get_protocol_fee_bps_view(env: Env) -> u32`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the configured protocol fee in basis points.
-- Events: None
-- Errors: None
-
-### get_accumulated_protocol_fees
-
-- Signature: `get_accumulated_protocol_fees(env: Env) -> i128`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the cumulative retained protocol fees.
-- Events: None
-- Errors: None
+- Signature: `pub fn get_admin(env: Env) -> Result<Address, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
 
 ### propose_admin
 
-- Signature: `propose_admin(env: Env, proposed: Address) -> bool`
-- Kind: Mutating
-- Auth: stored admin
-- Semantics: Starts a two-step admin transfer proposal with a timelock. Overwrites any existing pending proposal.
-- Events: `("admin", "proposed")`
-- Errors: `NotInitialized`, `UnauthorizedRole`, `CannotProposeSelf`
+- Signature: `pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidAdmin`; called helpers may propagate additional variants.
+- Events: events::admin_proposed, events::emit_admin, `adm_prop` topic
 
 ### accept_admin
 
-- Signature: `accept_admin(env: Env) -> bool`
-- Kind: Mutating
-- Auth: proposed admin
-- Semantics: Completes the timelocked admin transfer once `ADMIN_ROTATION_MIN_DELAY_LEDGERS` have elapsed since the proposal and before `ADMIN_ROTATION_PROPOSAL_TTL_LEDGERS` have elapsed.
-- Events: `("admin", "accepted")`
-- Errors: `NotInitialized`, `InvalidState`, `TimelockNotElapsed`, `AdminProposalExpired`, `UnauthorizedRole`
+- Signature: `pub fn accept_admin(env: Env) -> Result<(), EscrowError>`
+- Required signer: `pending` (`require_auth`)
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `NoPendingAdmin`; called helpers may propagate additional variants.
+- Events: events::admin_accepted, events::emit_admin, `adm_acc` topic
 
-### cancel_admin
+### cancel_admin_proposal
 
-- Signature: `cancel_admin(env: Env) -> bool`
-- Kind: Mutating
-- Auth: stored admin
-- Semantics: Aborts a pending admin transfer proposal (expired or not).
-- Events: `("admin", "cancelled")`
-- Errors: `NotInitialized`, `InvalidState`, `UnauthorizedRole`
-
-### get_admin_rotation_revision
-
-- Signature: `get_admin_rotation_revision(env: Env) -> u64`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the monotonic admin-rotation revision, defaulting to zero on upgrade.
-- Events: None
-- Errors: None
-
-### Checked admin rotation
-
-| Entrypoint | Signature (excluding `env: Env`) | Auth |
-| --- | --- | --- |
-| `propose_admin_checked` | `(proposed: Address, expected_revision: u64) -> bool` | Stored admin |
-| `accept_admin_checked` | `(expected_revision: u64) -> bool` | Proposed admin |
-| `cancel_admin_checked` | `(expected_revision: u64) -> bool` | Stored admin |
-| `recover_admin_proposal_checked` | `(expected_revision: u64) -> bool` | Stored admin |
-
-These mutating methods apply the same validation and timing rules as their legacy
-counterparts, but first reject a mismatched revision with `StaleNonce`. Recovery
-requires a pending proposal strictly older than `ADMIN_ROTATION_PROPOSAL_TTL_LEDGERS`.
-Every successful rotation, checked or legacy, increments the revision and emits
-`("admin_rotation_revision",)` with the new `u64`, followed by the existing admin
-event. At `u64::MAX`, rotation fails with `PotentialOverflow` without changing state.
-Other errors are the corresponding legacy errors. See
-[governance security](governance-security.md#concurrent-clients-and-retries) for
-snapshot reads and retry/migration guidance. Legacy methods retain latest-state
-behavior and require client migration for stale-intent protection.
+- Signature: `pub fn cancel_admin_proposal(env: Env) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `NoPendingAdmin`; called helpers may propagate additional variants.
+- Events: events::admin_cancelled, events::emit_admin, `adm_cncl` topic
 
 ### get_pending_admin
 
-- Signature: `get_pending_admin(env: Env) -> Option<Address>`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the pending admin proposal's proposed address, if any.
-- Events: None
-- Errors: None
+- Signature: `pub fn get_pending_admin(env: Env) -> Option<Address>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
 
-### get_pending_admin_proposed_at / pending_admin_proposed_at
+### set_paused
 
-- Signature: `get_pending_admin_proposed_at(env: Env) -> Option<u32>` (alias `pending_admin_proposed_at`)
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the ledger sequence the pending proposal was made at, if any.
-- Events: None
-- Errors: None
+- Signature: `pub fn set_paused(env: Env, caller: Address, paused: bool) -> Result<(), EscrowError>`
+- Required signer: `caller` (`require_auth`)
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `Unauthorized`; called helpers may propagate additional variants.
+- Events: events::paused
 
-### set_governed_params
+### set_pause_flags
 
-- Signature: `set_governed_params(env: Env, admin: Address, protocol_fee_bps: u32, max_escrow_total_stroops: i128) -> bool`
-- Kind: Mutating
-- Auth: stored admin
-- Semantics: Stores the protocol fee (capped at `10_000`, or 100%) and maximum escrow total and updates the readiness checklist.
-- Events: None
-- Errors: `NotInitialized`, `UnauthorizedRole`, `InvalidProtocolParameters`
+- Signature: `pub fn set_pause_flags(env: Env, caller: Address, flags: u32) -> Result<(), EscrowError>`
+- Required signer: `caller` (`require_auth`)
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidAmount`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: events::emit_admin, events::pause_flags, `pause` topic
 
-### get_governed_parameters
+### set_fee
 
-- Signature: `get_governed_parameters(env: Env) -> Option<GovernedParameters>`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the stored governance parameters, if present.
-- Events: None
-- Errors: None
+- Signature: `pub fn set_fee(env: Env, fee_bps: u32, treasury: Address) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `FeeTooHigh`, `InvalidParties`, `UpgradeNotReady`; called helpers may propagate additional variants.
+- Events: events::emit_admin, events::fee_set, `fee_set` topic
 
-### set_max_milestones
+### schedule_fee_change
 
-- Signature: `set_max_milestones(env: Env, admin: Address, max_milestones: u32) -> bool`
-- Kind: Mutating
-- Auth: stored admin
-- Semantics: Admin-controlled setter for the per-contract maximum number of milestones. The value must be within the safe bounds `MIN_MAX_MILESTONES..=MAX_MAX_MILESTONES`.
-- Events: None
-- Errors: `NotInitialized`, `UnauthorizedRole`, `InvalidProtocolParameters`
+- Signature: `pub fn schedule_fee_change( env: Env, fee_bps: u32, treasury: Address, ) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ArithmeticOverflow`, `FeeTooHigh`, `InvalidParties`; called helpers may propagate additional variants.
+- Events: events::emit_admin, events::fee_scheduled, `fee_sched` topic
 
-### get_max_milestones
+### cancel_fee_change
 
-- Signature: `get_max_milestones(env: Env) -> u32`
-- Kind: Read-only
-- Auth: None
-- Semantics: Returns the configured maximum milestones per contract, or the compile-time default `MAX_MILESTONES` when unset.
-- Events: None
-- Errors: None
+- Signature: `pub fn cancel_fee_change(env: Env) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `NoPendingUpgrade`; called helpers may propagate additional variants.
+- Events: events::emit_admin, events::fee_cancelled, `fee_cncl` topic
 
-## Error-code cross-reference
+### execute_fee_change
 
-The authoritative error enums are in [contracts/escrow/src/lib.rs](../../contracts/escrow/src/lib.rs) and [contracts/escrow/src/types.rs](../../contracts/escrow/src/types.rs). The ABI summary above uses the current live error names and maps them to the same contract-facing error values used by the runtime.
+- Signature: `pub fn execute_fee_change(env: Env) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `NoPendingUpgrade`, `UpgradeNotReady`; called helpers may propagate additional variants.
+- Events: events::emit_admin, events::fee_executed, `fee_exec` topic
 
-## Security notes
+### get_pending_fee_change
 
-- Mutating entrypoints are guarded by the initialization, pause, and emergency flags where applicable.
-- Admin and participant authorization is enforced via `require_auth()` on the relevant caller addresses.
-- Finalization and migration flows are documented as live only where the current implementation actually exposes them.
-- Planned fee-withdrawal, migration, and admin-transfer entrypoints are intentionally not described as live API in this document.
+- Signature: `pub fn get_pending_fee_change(env: Env) -> Option<PendingFeeChange>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_fee_config
+
+- Signature: `pub fn get_fee_config(env: Env) -> (u32, Option<Address>)`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_escrow_fee
+
+- Signature: `pub fn get_escrow_fee(env: Env, id: u64) -> u32`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_pause_flags
+
+- Signature: `pub fn get_pause_flags(env: Env) -> u32`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_paused_at
+
+- Signature: `pub fn get_paused_at(env: Env) -> Option<u64>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### emergency_withdraw
+
+- Signature: `pub fn emergency_withdraw(env: Env, id: u64, caller: Address) -> Result<(), EscrowError>`
+- Required signer: `caller` (`require_auth`)
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ArithmeticOverflow`, `EmergencyExitNotAvailable`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, `emerg` topic
+
+### get_emergency_exit_eta
+
+- Signature: `pub fn get_emergency_exit_eta(env: Env) -> Option<u64>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### is_paused
+
+- Signature: `pub fn is_paused(env: Env) -> bool`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_liability
+
+- Signature: `pub fn get_liability(env: Env, token: Address) -> i128`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_claimable
+
+- Signature: `pub fn get_claimable(env: Env, recipient: Address, token: Address) -> i128`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### claim_funds
+
+- Signature: `pub fn claim_funds(env: Env, recipient: Address, token: Address) -> Result<i128, EscrowError>`
+- Required signer: `recipient` (`require_auth`)
+- Pause category: PAUSE_RELEASE
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### sweep_surplus
+
+- Signature: `pub fn sweep_surplus(env: Env, token: Address, to: Address) -> Result<i128, EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidParties`, `NoSurplus`; called helpers may propagate additional variants.
+- Events: events::emit_pair, events::sweep, `sweep` topic
+
+### set_payout_address
+
+- Signature: `pub fn set_payout_address(env: Env, id: u64, payout: Address) -> Result<(), EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: PAUSE_RELEASE
+- Errors: Referenced variants: `InvalidParties`, `InvalidSplitConfig`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, events::payout, `payout` topic
+
+### get_payout_address
+
+- Signature: `pub fn get_payout_address(env: Env, id: u64) -> Result<Address, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### freeze_escrow
+
+- Signature: `pub fn freeze_escrow(env: Env, id: u64, reason: Symbol) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ContractNotFound`, `EscrowCompacted`, `EscrowFrozen`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, events::frozen, `frozen` topic
+
+### unfreeze_escrow
+
+- Signature: `pub fn unfreeze_escrow(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ContractNotFound`, `EscrowCompacted`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, events::unfrozen, `unfrozen` topic
+
+### is_frozen
+
+- Signature: `pub fn is_frozen(env: Env, id: u64) -> bool`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### set_max_open_escrows
+
+- Signature: `pub fn set_max_open_escrows(env: Env, max: u32) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: events::emit_admin, events::max_open_escrows, `max_open` topic
+
+### get_open_escrows
+
+- Signature: `pub fn get_open_escrows(env: Env, client: Address) -> u32`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### recount_open_escrows
+
+- Signature: `pub fn recount_open_escrows(env: Env, client: Address, start: u32, limit: u32) -> u32`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: `recount` topic
+
+### set_token_allowed
+
+- Signature: `pub fn set_token_allowed(env: Env, token: Address, allowed: bool) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidParties`; called helpers may propagate additional variants.
+- Events: events::emit_admin, events::token_allowed, `tok_allow` topic
+
+### is_token_allowed
+
+- Signature: `pub fn is_token_allowed(env: Env, token: Address) -> bool`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### set_allowlist_enabled
+
+- Signature: `pub fn set_allowlist_enabled(env: Env, enabled: bool) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: events::allowlist_enabled, events::emit_admin, `allowlist` topic
+
+### is_allowlist_enabled
+
+- Signature: `pub fn is_allowlist_enabled(env: Env) -> bool`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### create_contract
+
+- Signature: `pub fn create_contract( env: Env, client: Address, freelancer: Address, token: Address, milestone_amounts: Vec<i128>, ) -> Result<u64, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### create_contract_with_review
+
+- Signature: `pub fn create_contract_with_review( env: Env, client: Address, freelancer: Address, token: Address, milestone_amounts: Vec<i128>, review_window_secs: u64, ) -> Result<u64, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidReviewWindow`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### create_and_fund
+
+- Signature: `pub fn create_and_fund( env: Env, client: Address, freelancer: Address, token: Address, milestone_amounts: Vec<i128>, ) -> Result<u64, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### accept_escrow
+
+- Signature: `pub fn accept_escrow(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::accepted
+
+### is_accepted
+
+- Signature: `pub fn is_accepted(env: Env, id: u64) -> bool`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### create_contract_sequential
+
+- Signature: `pub fn create_contract_sequential( env: Env, client: Address, freelancer: Address, token: Address, milestone_amounts: Vec<i128>, ) -> Result<u64, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: events::emit_escrow, events::sequential, `seq` topic
+
+### next_releasable
+
+- Signature: `pub fn next_releasable(env: Env, id: u64) -> Result<Option<u32>, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### set_team_split
+
+- Signature: `pub fn set_team_split( env: Env, id: u64, payees: Vec<(Address, u32)>, ) -> Result<(), EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `InvalidSplitConfig`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, events::team, `team` topic
+
+### get_team_split
+
+- Signature: `pub fn get_team_split(env: Env, id: u64) -> Vec<(Address, u32)>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### deposit_funds
+
+- Signature: `pub fn deposit_funds(env: Env, id: u64, amount: i128) -> Result<(), EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: PAUSE_DEPOSIT
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### deposit_from
+
+- Signature: `pub fn deposit_from(env: Env, id: u64, funder: Address, amount: i128) -> Result<(), EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: PAUSE_DEPOSIT
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### withdraw_deposit
+
+- Signature: `pub fn withdraw_deposit( env: Env, id: u64, funder: Address, amount: i128, ) -> Result<(), EscrowError>`
+- Required signer: `funder` (`require_auth`)
+- Pause category: PAUSE_DEPOSIT
+- Errors: Referenced variants: `ArithmeticOverflow`, `InsufficientFunds`, `InvalidAmount`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, `wd_dep` topic
+
+### get_funders
+
+- Signature: `pub fn get_funders(env: Env, id: u64) -> Map<Address, i128>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### submit_milestone
+
+- Signature: `pub fn submit_milestone(env: Env, id: u64, index: u32) -> Result<(), EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: PAUSE_RELEASE
+- Errors: Referenced variants: `ArithmeticOverflow`, `InsufficientFunds`, `InvalidStatus`, `MilestoneAlreadyReleased`; called helpers may propagate additional variants.
+- Events: events::submit
+
+### claim_milestone
+
+- Signature: `pub fn claim_milestone(env: Env, id: u64, index: u32) -> Result<(), EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: PAUSE_RELEASE
+- Errors: Referenced variants: `ArithmeticOverflow`, `InsufficientFunds`, `InvalidStatus`, `MilestoneNotSubmitted`, `ReviewWindowActive`; called helpers may propagate additional variants.
+- Events: events::claim, events::completed, events::release
+
+### get_milestone_status
+
+- Signature: `pub fn get_milestone_status(env: Env, id: u64, index: u32) -> Result<MilestoneStatus, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `MilestoneNotFound`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_submitted_at
+
+- Signature: `pub fn get_submitted_at(env: Env, id: u64, index: u32) -> Option<u64>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_review_window
+
+- Signature: `pub fn get_review_window(env: Env, id: u64) -> Result<u64, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### release_milestone
+
+- Signature: `pub fn release_milestone(env: Env, id: u64, index: u32) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_RELEASE
+- Errors: Referenced variants: `InvalidStatus`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### set_approvers
+
+- Signature: `pub fn set_approvers( env: Env, id: u64, approvers: Vec<Address>, threshold: u32, ) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `InvalidPanel`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::approvers_set
+
+### approve_release
+
+- Signature: `pub fn approve_release( env: Env, id: u64, index: u32, approver: Address, ) -> Result<(), EscrowError>`
+- Required signer: `approver` (`require_auth`)
+- Pause category: PAUSE_RELEASE
+- Errors: Referenced variants: `InvalidStatus`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: events::approval
+
+### get_approvers
+
+- Signature: `pub fn get_approvers(env: Env, id: u64) -> Vec<Address>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_approval_threshold
+
+- Signature: `pub fn get_approval_threshold(env: Env, id: u64) -> u32`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_approvals
+
+- Signature: `pub fn get_approvals(env: Env, id: u64, index: u32) -> Vec<Address>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### release_partial
+
+- Signature: `pub fn release_partial(env: Env, id: u64, index: u32, amount: i128) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_RELEASE
+- Errors: Referenced variants: `ArithmeticOverflow`, `InsufficientFunds`, `InvalidAmount`, `InvalidStatus`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: events::completed, events::partial_release
+
+### get_milestone_paid
+
+- Signature: `pub fn get_milestone_paid(env: Env, id: u64, index: u32) -> Result<i128, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `MilestoneNotFound`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### release_milestones
+
+- Signature: `pub fn release_milestones(env: Env, id: u64, indices: Vec<u32>) -> Result<i128, EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_RELEASE
+- Errors: Referenced variants: `ArithmeticOverflow`, `DuplicateIndex`, `InsufficientFunds`, `InvalidMilestones`, `InvalidStatus`, `MilestoneNotFound`, `OutOfOrder`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: events::batch_release, events::completed, events::release
+
+### pay_bonus
+
+- Signature: `pub fn pay_bonus(env: Env, id: u64, amount: i128) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_RELEASE
+- Errors: Referenced variants: `ArithmeticOverflow`, `InvalidAmount`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::bonus
+
+### get_bonus
+
+- Signature: `pub fn get_bonus(env: Env, id: u64) -> i128`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_bonus_total
+
+- Signature: `pub fn get_bonus_total(env: Env, freelancer: Address) -> i128`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### open_dispute
+
+- Signature: `pub fn open_dispute(env: Env, id: u64, caller: Address) -> Result<(), EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: PAUSE_DISPUTE
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### open_dispute_with_reason
+
+- Signature: `pub fn open_dispute_with_reason( env: Env, id: u64, caller: Address, reason: Symbol, ) -> Result<(), EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### propose_arbiter
+
+- Signature: `pub fn propose_arbiter(env: Env, id: u64, arbiter: Address) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `InvalidParties`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: `arb_prop` topic
+
+### accept_arbiter
+
+- Signature: `pub fn accept_arbiter(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `ChangeOrderNotFound`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: `arb_set` topic
+
+### get_arbiter
+
+- Signature: `pub fn get_arbiter(env: Env, id: u64) -> Option<Address>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### resolve_dispute
+
+- Signature: `pub fn resolve_dispute( env: Env, caller: Address, id: u64, freelancer_bps: u32, bond_to_opener: bool, ) -> Result<(), EscrowError>`
+- Required signer: `caller` (`require_auth`)
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidSplit`, `InvalidStatus`, `PanelRequired`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### open_milestone_dispute
+
+- Signature: `pub fn open_milestone_dispute( env: Env, id: u64, index: u32, caller: Address, ) -> Result<(), EscrowError>`
+- Required signer: `caller` (`require_auth`)
+- Pause category: PAUSE_DISPUTE
+- Errors: Referenced variants: `ArithmeticOverflow`, `DuplicateIndex`, `InsufficientFunds`, `InvalidAmount`, `InvalidStatus`, `MilestoneAlreadyReleased`, `MilestoneNotFound`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: events::milestone_dispute
+
+### resolve_milestone_dispute
+
+- Signature: `pub fn resolve_milestone_dispute( env: Env, caller: Address, id: u64, index: u32, freelancer_bps: u32, bond_to_opener: bool, ) -> Result<(), EscrowError>`
+- Required signer: `caller` (`require_auth`)
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ArithmeticOverflow`, `InsufficientFunds`, `InvalidSplit`, `InvalidStatus`, `MilestoneAlreadyReleased`, `MilestoneNotFound`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: events::completed, events::milestone_resolved
+
+### get_milestone_dispute
+
+- Signature: `pub fn get_milestone_dispute(env: Env, id: u64, index: u32) -> Option<(Address, i128, i128)>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### set_panel
+
+- Signature: `pub fn set_panel(env: Env, members: Vec<Address>, threshold: u32) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `UpgradeNotReady`; called helpers may propagate additional variants.
+- Events: events::panel
+
+### schedule_panel_change
+
+- Signature: `pub fn schedule_panel_change( env: Env, members: Vec<Address>, threshold: u32, ) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ArithmeticOverflow`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### cancel_panel_change
+
+- Signature: `pub fn cancel_panel_change(env: Env) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `NoPendingUpgrade`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### execute_panel_change
+
+- Signature: `pub fn execute_panel_change(env: Env) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `NoPendingUpgrade`, `UpgradeNotReady`; called helpers may propagate additional variants.
+- Events: events::emit_admin, `panel` topic
+
+### get_pending_panel_change
+
+- Signature: `pub fn get_pending_panel_change(env: Env) -> Option<PendingPanelChange>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### vote_resolution
+
+- Signature: `pub fn vote_resolution( env: Env, member: Address, id: u64, freelancer_bps: u32, ) -> Result<(), EscrowError>`
+- Required signer: `member` (`require_auth`)
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidSplit`, `InvalidStatus`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, events::panel_vote, events::panel_vote_tally, `vote` topic, `voted` topic
+
+### resolve_expired_dispute
+
+- Signature: `pub fn resolve_expired_dispute(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ArithmeticOverflow`, `InvalidStatus`, `NotExpired`; called helpers may propagate additional variants.
+- Events: events::dispute_timeout
+
+### propose_change_order
+
+- Signature: `pub fn propose_change_order(env: Env, id: u64, amounts: Vec<i128>) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, `chg_prop` topic
+
+### propose_change_order_with_due
+
+- Signature: `pub fn propose_change_order_with_due( env: Env, id: u64, amounts: Vec<i128>, due_dates: Vec<u64>, ) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `InvalidAmount`, `InvalidMetadata`, `InvalidMilestones`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::change_order_proposed
+
+### accept_change_order
+
+- Signature: `pub fn accept_change_order(env: Env, id: u64) -> Result<(u32, i128), EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `ArithmeticOverflow`, `ChangeOrderNotFound`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::change_order_accepted, events::emit_escrow, `chg_ord` topic
+
+### reject_change_order
+
+- Signature: `pub fn reject_change_order(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `ChangeOrderNotFound`; called helpers may propagate additional variants.
+- Events: events::change_order_rejected, events::emit_escrow, `chg_rej` topic
+
+### get_change_order
+
+- Signature: `pub fn get_change_order(env: Env, id: u64) -> Option<Vec<i128>>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### set_milestone_due
+
+- Signature: `pub fn set_milestone_due(env: Env, id: u64, dates: Vec<u64>) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `InvalidMetadata`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, events::milestone_due, `m_due` topic
+
+### accept_milestone_due
+
+- Signature: `pub fn accept_milestone_due(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `InvalidMetadata`; called helpers may propagate additional variants.
+- Events: `m_ack` topic
+
+### get_milestone_due
+
+- Signature: `pub fn get_milestone_due(env: Env, id: u64, index: u32) -> Option<u64>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### is_milestone_due_acked
+
+- Signature: `pub fn is_milestone_due_acked(env: Env, id: u64) -> bool`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### reclaim_overdue
+
+- Signature: `pub fn reclaim_overdue(env: Env, id: u64, index: u32) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_CANCEL
+- Errors: Referenced variants: `ArithmeticOverflow`, `InvalidMetadata`, `InvalidStatus`, `NotExpired`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, events::milestone_reclaimed, `reclaim` topic
+
+### set_terms
+
+- Signature: `pub fn set_terms( env: Env, id: u64, terms_hash: BytesN<32>, milestone_hashes: Vec<BytesN<32>>, ) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `InvalidMetadata`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::terms
+
+### deliver
+
+- Signature: `pub fn deliver( env: Env, id: u64, index: u32, delivery_hash: BytesN<32>, ) -> Result<(), EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: PAUSE_RELEASE
+- Errors: Referenced variants: `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::deliver
+
+### get_terms
+
+- Signature: `pub fn get_terms(env: Env, id: u64) -> Option<(BytesN<32>, Vec<BytesN<32>>)>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_delivery
+
+- Signature: `pub fn get_delivery(env: Env, id: u64, index: u32) -> Option<BytesN<32>>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### expire_unfunded
+
+- Signature: `pub fn expire_unfunded(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: PAUSE_CANCEL
+- Errors: Referenced variants: `InvalidStatus`, `NotExpired`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, `expired` topic
+
+### get_fund_by
+
+- Signature: `pub fn get_fund_by(env: Env, id: u64) -> u64`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### propose_settlement
+
+- Signature: `pub fn propose_settlement( env: Env, id: u64, proposer: Address, freelancer_amount: i128, ) -> Result<(), EscrowError>`
+- Required signer: `proposer` (`require_auth`)
+- Pause category: PAUSE_CANCEL
+- Errors: Referenced variants: `ArithmeticOverflow`, `InvalidAmount`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, `settle_p` topic
+
+### accept_settlement
+
+- Signature: `pub fn accept_settlement( env: Env, id: u64, acceptor: Address, freelancer_amount: i128, ) -> Result<(), EscrowError>`
+- Required signer: `acceptor` (`require_auth`)
+- Pause category: PAUSE_CANCEL
+- Errors: Referenced variants: `ArithmeticOverflow`, `InvalidAmount`, `InvalidStatus`, `SettlementMismatch`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, events::publish_escrow_settled_v2, `settled` topic
+
+### withdraw_settlement
+
+- Signature: `pub fn withdraw_settlement(env: Env, id: u64, proposer: Address) -> Result<(), EscrowError>`
+- Required signer: `proposer` (`require_auth`)
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `SettlementMismatch`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, `settle_w` topic
+
+### get_settlement
+
+- Signature: `pub fn get_settlement(env: Env, id: u64) -> Option<SettlementProposal>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### resign
+
+- Signature: `pub fn resign(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: PAUSE_CANCEL
+- Errors: Referenced variants: `ArithmeticOverflow`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, `resign` topic
+
+### get_resignations
+
+- Signature: `pub fn get_resignations(env: Env, freelancer: Address) -> u32`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### was_resigned
+
+- Signature: `pub fn was_resigned(env: Env, id: u64) -> bool`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### request_cancel
+
+- Signature: `pub fn request_cancel(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_CANCEL
+- Errors: Referenced variants: `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::cancel_requested
+
+### withdraw_cancel_request
+
+- Signature: `pub fn withdraw_cancel_request(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_CANCEL
+- Errors: Referenced variants: `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::cancel_request_withdrawn
+
+### cancel_contract
+
+- Signature: `pub fn cancel_contract(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_CANCEL
+- Errors: Referenced variants: `ArithmeticOverflow`, `InvalidStatus`, `NotExpired`; called helpers may propagate additional variants.
+- Events: events::cancel
+
+### issue_reputation
+
+- Signature: `pub fn issue_reputation(env: Env, id: u64, rating: u32) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_REPUTATION
+- Errors: Referenced variants: `BelowReputationThreshold`, `EscrowCompacted`, `InvalidRating`, `InvalidStatus`, `ReputationAlreadyIssued`; called helpers may propagate additional variants.
+- Events: events::reputation
+
+### rate_client
+
+- Signature: `pub fn rate_client(env: Env, id: u64, rating: u32) -> Result<(), EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: PAUSE_REPUTATION
+- Errors: Referenced variants: `BelowReputationThreshold`, `InvalidRating`, `InvalidStatus`, `ReputationAlreadyIssued`; called helpers may propagate additional variants.
+- Events: events::client_rating, events::emit_escrow, `rep_cli` topic
+
+### void_rating
+
+- Signature: `pub fn void_rating(env: Env, id: u64, reason: Symbol) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: PAUSE_REPUTATION
+- Errors: Referenced variants: `RatingAlreadyVoided`, `RatingNotFound`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, events::rating_voided, `rep_void` topic
+
+### get_rating
+
+- Signature: `pub fn get_rating(env: Env, id: u64) -> Option<RatingRecord>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### void_client_rating
+
+- Signature: `pub fn void_client_rating(env: Env, id: u64, reason: Symbol) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: PAUSE_REPUTATION
+- Errors: Referenced variants: `RatingAlreadyVoided`, `RatingNotFound`; called helpers may propagate additional variants.
+- Events: `rep_cvoid` topic
+
+### get_client_rating
+
+- Signature: `pub fn get_client_rating(env: Env, id: u64) -> Option<ClientRatingRecord>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_contract
+
+- Signature: `pub fn get_contract(env: Env, id: u64) -> Result<EscrowContract, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### migrate_escrows
+
+- Signature: `pub fn migrate_escrows(env: Env, ids: Vec<u64>) -> Result<u32, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidAmount`; called helpers may propagate additional variants.
+- Events: events::emit_admin, events::migrated, `migrated` topic
+
+### extend_escrow_ttl
+
+- Signature: `pub fn extend_escrow_ttl(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ContractNotFound`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### extend_escrows_ttl
+
+- Signature: `pub fn extend_escrows_ttl(env: Env, ids: Vec<u64>) -> Result<u32, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidAmount`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### extend_reputation_ttl
+
+- Signature: `pub fn extend_reputation_ttl(env: Env, freelancer: Address)`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### extend_party_ttl
+
+- Signature: `pub fn extend_party_ttl(env: Env, party: Address, start_page: u32, max_pages: u32)`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### count_client_escrows
+
+- Signature: `pub fn count_client_escrows(env: Env, client: Address) -> u32`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### count_freelancer_escrows
+
+- Signature: `pub fn count_freelancer_escrows(env: Env, freelancer: Address) -> u32`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_client_escrows
+
+- Signature: `pub fn get_client_escrows(env: Env, client: Address, start: u32, limit: u32) -> Vec<u64>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_freelancer_escrows
+
+- Signature: `pub fn get_freelancer_escrows( env: Env, freelancer: Address, start: u32, limit: u32, ) -> Vec<u64>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### create_stream
+
+- Signature: `pub fn create_stream( env: Env, client: Address, freelancer: Address, token: Address, amount: i128, start: u64, end: u64, ) -> Result<u64, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidSchedule`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### create_stream_with_cliff
+
+- Signature: `pub fn create_stream_with_cliff( env: Env, client: Address, freelancer: Address, token: Address, amount: i128, start: u64, cliff: u64, end: u64, ) -> Result<u64, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidSchedule`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### vested
+
+- Signature: `pub fn vested(env: Env, id: u64) -> Result<i128, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ContractNotFound`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_stream
+
+- Signature: `pub fn get_stream(env: Env, id: u64) -> Result<Stream, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ContractNotFound`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### propose_stream_extension
+
+- Signature: `pub fn propose_stream_extension( env: Env, id: u64, proposer: Address, new_amount: i128, new_end: u64, ) -> Result<(), EscrowError>`
+- Required signer: `proposer` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `ContractNotFound`, `InvalidStatus`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: `strm_extp` topic
+
+### accept_stream_extension
+
+- Signature: `pub fn accept_stream_extension( env: Env, id: u64, acceptor: Address, ) -> Result<(), EscrowError>`
+- Required signer: `acceptor` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `ArithmeticOverflow`, `ContractNotFound`, `InvalidStatus`, `SettlementMismatch`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: `strm_ext` topic
+
+### get_stream_extension
+
+- Signature: `pub fn get_stream_extension(env: Env, id: u64) -> Option<StreamExtension>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### withdraw_vested
+
+- Signature: `pub fn withdraw_vested(env: Env, id: u64) -> Result<i128, EscrowError>`
+- Required signer: `c.freelancer` (`require_auth`)
+- Pause category: PAUSE_RELEASE
+- Errors: Referenced variants: `ArithmeticOverflow`, `ContractNotFound`, `InvalidAmount`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::completed, events::emit_escrow, `stream_wd` topic
+
+### stop_stream
+
+- Signature: `pub fn stop_stream(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: `c.client` (`require_auth`)
+- Pause category: PAUSE_CANCEL
+- Errors: Referenced variants: `ArithmeticOverflow`, `ContractNotFound`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, `stream_st` topic
+
+### propose_amendment
+
+- Signature: `pub fn propose_amendment( env: Env, id: u64, proposer: Address, new_amounts: Vec<i128>, ) -> Result<u32, EscrowError>`
+- Required signer: `proposer` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `ArithmeticOverflow`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, `amend_p` topic
+
+### accept_amendment
+
+- Signature: `pub fn accept_amendment(env: Env, id: u64, acceptor: Address, nonce: u32) -> Result<(), EscrowError>`
+- Required signer: `acceptor` (`require_auth`)
+- Pause category: PAUSE_CREATE
+- Errors: Referenced variants: `ArithmeticOverflow`, `InvalidStatus`, `SettlementMismatch`, `Unauthorized`; called helpers may propagate additional variants.
+- Events: events::emit_escrow, `amended` topic
+
+### get_amendment
+
+- Signature: `pub fn get_amendment(env: Env, id: u64) -> Option<Amendment>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_milestone
+
+- Signature: `pub fn get_milestone(env: Env, id: u64, index: u32) -> Result<Milestone, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `MilestoneNotFound`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_escrow_summary
+
+- Signature: `pub fn get_escrow_summary(env: Env, id: u64) -> Result<EscrowSummary, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_escrow_summaries
+
+- Signature: `pub fn get_escrow_summaries( env: Env, ids: Vec<u64>, ) -> Result<Vec<EscrowSummary>, EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `InvalidAmount`; called helpers may propagate additional variants.
+- Events: No direct event emission found; called helpers may emit events.
+
+### compact_escrow
+
+- Signature: `pub fn compact_escrow(env: Env, id: u64) -> Result<(), EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ArithmeticOverflow`, `NotCompactable`; called helpers may propagate additional variants.
+- Events: events::compacted, events::emit_escrow, `compact` topic
+
+### get_receipt
+
+- Signature: `pub fn get_receipt(env: Env, id: u64) -> Option<EscrowReceipt>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### contract_count
+
+- Signature: `pub fn contract_count(env: Env) -> u64`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_reputation
+
+- Signature: `pub fn get_reputation(env: Env, freelancer: Address) -> Reputation`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_weighted_reputation
+
+- Signature: `pub fn get_weighted_reputation(env: Env, freelancer: Address) -> WeightedReputation`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_reputation_score
+
+- Signature: `pub fn get_reputation_score(env: Env, freelancer: Address) -> Option<u32>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### grant_role
+
+- Signature: `pub fn grant_role(env: Env, role: Role, account: Address) -> Result<(), EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### revoke_role
+
+- Signature: `pub fn revoke_role(env: Env, role: Role, account: Address) -> Result<(), EscrowError>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Returns `EscrowError`; variants may propagate from called helpers.
+- Events: No direct event emission found; called helpers may emit events.
+
+### has_role
+
+- Signature: `pub fn has_role(env: Env, role: Role, account: Address) -> bool`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### schedule_upgrade
+
+- Signature: `pub fn schedule_upgrade(env: Env, wasm_hash: BytesN<32>) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ArithmeticOverflow`, `InvalidMetadata`; called helpers may propagate additional variants.
+- Events: events::emit_admin, events::upgrade_scheduled, `upg_sched` topic
+
+### cancel_upgrade
+
+- Signature: `pub fn cancel_upgrade(env: Env) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `NoPendingUpgrade`; called helpers may propagate additional variants.
+- Events: events::emit_admin, events::upgrade_cancelled, `upg_cncl` topic
+
+### execute_upgrade
+
+- Signature: `pub fn execute_upgrade(env: Env) -> Result<(), EscrowError>`
+- Required signer: admin via `require_admin`
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: Referenced variants: `ArithmeticOverflow`, `NoPendingUpgrade`, `UpgradeNotReady`; called helpers may propagate additional variants.
+- Events: events::emit_admin, events::upgraded, `upgraded` topic
+
+### get_pending_upgrade
+
+- Signature: `pub fn get_pending_upgrade(env: Env) -> Option<PendingUpgrade>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_panel
+
+- Signature: `pub fn get_panel(env: Env) -> Option<Panel>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_votes
+
+- Signature: `pub fn get_votes(env: Env, id: u64) -> Map<Address, u32>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### submit_evidence
+
+- Signature: `pub fn submit_evidence( env: Env, id: u64, caller: Address, evidence_hash: BytesN<32>, ) -> Result<(), EscrowError>`
+- Required signer: `caller` (`require_auth`)
+- Pause category: PAUSE_DISPUTE
+- Errors: Referenced variants: `InvalidAmount`, `InvalidStatus`; called helpers may propagate additional variants.
+- Events: events::evidence
+
+### get_evidence
+
+- Signature: `pub fn get_evidence(env: Env, id: u64) -> Vec<(Address, BytesN<32>, u64)>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_dispute_bond
+
+- Signature: `pub fn get_dispute_bond(env: Env, id: u64) -> Option<(Address, i128)>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_dispute_reason
+
+- Signature: `pub fn get_dispute_reason(env: Env, id: u64) -> Option<Symbol>`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_client_reputation
+
+- Signature: `pub fn get_client_reputation(env: Env, client: Address) -> Reputation`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.
+
+### get_outcomes
+
+- Signature: `pub fn get_outcomes(env: Env, addr: Address) -> Outcomes`
+- Required signer: No direct signer check found; called helpers may enforce authorization.
+- Pause category: No direct pause category found; called helpers may enforce one.
+- Errors: No `EscrowError` return in signature.
+- Events: No direct event emission found; called helpers may emit events.

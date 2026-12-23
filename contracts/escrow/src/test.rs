@@ -13332,6 +13332,51 @@ fn contract_doc_matches_source_entrypoints() {
 }
 
 #[test]
+fn abi_reference_matches_entrypoints() {
+    const DOC: &str = include_str!("../../../docs/escrow/abi-reference.md");
+    const SRC: &str = include_str!("lib.rs");
+
+    fn entrypoint_names(source: &str) -> std::collections::BTreeSet<&str> {
+        let mut names = std::collections::BTreeSet::new();
+        let mut in_escrow_impl = false;
+
+        for line in source.lines() {
+            if line.trim() == "impl Escrow {" {
+                in_escrow_impl = true;
+                continue;
+            }
+            if !in_escrow_impl {
+                continue;
+            }
+            if line == "}" {
+                break;
+            }
+
+            if let Some(declaration) = line.trim_start().strip_prefix("pub fn ") {
+                if let Some(name) = declaration.split('(').next() {
+                    names.insert(name);
+                }
+            }
+        }
+
+        names
+    }
+
+    let source_names = entrypoint_names(SRC);
+    let documented_names: std::collections::BTreeSet<_> = DOC
+        .lines()
+        .filter_map(|line| line.strip_prefix("### "))
+        .collect();
+    let missing: Vec<_> = source_names.difference(&documented_names).copied().collect();
+    let extra: Vec<_> = documented_names.difference(&source_names).copied().collect();
+
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "ABI reference drift: missing sections for {missing:?}; extra sections {extra:?}"
+    );
+}
+
+#[test]
 fn dispute_evidence_ttl_extends_and_settlement_clears_it() {
     let s = setup();
     let id = funded_escrow(&s);
