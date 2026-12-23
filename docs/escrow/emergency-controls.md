@@ -47,5 +47,27 @@ Emergency withdrawal returns the held funds according to escrow status:
 | `Funded` | Funds not backing submitted milestones | Funds backing submitted milestones |
 | `Disputed` | Half of held funds, including any rounding remainder | Half of held funds |
 
+## Emergency Exit (`emergency_withdraw`)
+
+After the contract has been paused continuously for `EMERGENCY_EXIT_DELAY_SECS`
+(30 days), either the client or the freelancer can unwind a `Created`, `Funded`,
+or `Disputed` escrow even while paused or frozen. The escrow ends `Cancelled`,
+`("emerg", id) -> (to_client, to_freelancer)` is emitted, any dispute bond is
+returned to its opener, and liability is reduced by the released funds.
+
+Payout of `held = funded_amount - released_amount` depends on the escrow kind:
+
+| Escrow state | Freelancer share | Client share | Bookkeeping |
+|---|---|---|---|
+| `Created` / `Funded`, regular milestones | Unpaid amount backing submitted milestones | Everything else (pro-rata to funders) | Submitted milestones are marked released |
+| `Funded`, stream | `stream_vested(...) - stream.withdrawn`, i.e. what vested at exit time but was not withdrawn (as in `stop_stream`) | Unvested remainder (pro-rata to funders) | `stream.stopped_at` is set to freeze vesting and the stream is saved; milestone 0 is marked released if fully vested |
+| `Disputed` | `held / 2` | `held - held / 2` (rounding remainder to client) | Unchanged 50/50 split |
+
+Protocol fees (when configured) are deducted from the freelancer share by the
+standard payout path; the client share is refunded pro-rata to funders. Because
+`submit_milestone` rejects stream escrows, their `submitted_backing` is always 0;
+using vesting instead ensures a paused stream still pays the freelancer for work
+already vested rather than refunding everything to the client.
+
 In a `Disputed` escrow, the dispute bond is returned to its opener. The escrow
 closes as `Cancelled`.
