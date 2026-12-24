@@ -5812,7 +5812,7 @@ Ok(())
                     return Err(EscrowError::InvalidMetadata);
                 }
             }
-            previous = Some(due);
+            previous = due;
         }
         let key = DataKey::MilestoneDue(id);
         put(&env, &key, &dates);
