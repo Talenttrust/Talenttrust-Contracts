@@ -8,6 +8,7 @@ use soroban_sdk::{
     token::TokenClient,
     vec, IntoVal, TryFromVal, TryIntoVal,
 };
+use proptest::prelude::*;
 use std::ops::Deref;
 
 /// One token amount unit in tests: the minimum milestone amount, so every
@@ -1780,6 +1781,253 @@ fn multi_feature_balance_conservation_property_test() {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+type LifecycleOp = (u8, u8, u16, u16);
+
+fn assert_open_escrow_counts(
+    s: &Setup,
+    clients: &[Address],
+    escrows: &[ConservationEscrow],
+    owners: &[usize],
+) {
+    for (client_index, client) in clients.iter().enumerate() {
+        let expected = escrows
+            .iter()
+            .zip(owners.iter())
+            .filter(|(escrow, owner)| {
+                **owner == client_index
+                    && matches!(
+                        s.escrow.get_contract(&escrow.id).status,
+                        ContractStatus::Created
+                            | ContractStatus::Funded
+                            | ContractStatus::Disputed
+                    )
+            })
+            .count() as u32;
+        assert_eq!(
+            s.escrow.get_open_escrows(client),
+            expected,
+            "open escrow count mismatch for client {}",
+            client_index
+        );
+    }
+}
+
+fn run_proptest_escrow_lifecycle(n_clients: usize, ops: &[LifecycleOp]) {
+    const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+    let s = setup();
+    let mut clients: std::vec::Vec<Address> = std::vec::Vec::new();
+    clients.push(s.client.clone());
+    while clients.len() < n_clients {
+        clients.push(Address::generate(&s.env));
+    }
+    let minter = StellarAssetClient::new(&s.env, &s.token.address);
+    for client in clients.iter() {
+        minter.mint(client, &(10_000_000 * U));
+    }
+    let token2 = s
+        .env
+        .register_stellar_asset_contract_v2(s.admin.clone())
+        .address();
+
+    let mut escrows: std::vec::Vec<ConservationEscrow> = std::vec::Vec::new();
+    let mut owners: std::vec::Vec<usize> = std::vec::Vec::new();
+
+    for (operation_index, raw) in ops.iter().enumerate() {
+        let step = operation_index as u32 + 1;
+        let kind = raw.0 % 17;
+
+        if kind == 0 || escrows.is_empty() {
+            // Creating an escrow is the only useful operation on an empty state.
+            let client_index = (raw.1 as usize) % clients.len();
+            let m0 = U * (1 + (raw.2 as i128 % 10));
+            let m1 = U * (1 + (raw.3 as i128 % 10));
+            let result = s.escrow.try_create_contract(
+                &clients[client_index],
+                &s.freelancer,
+                &s.token.address,
+                &vec![&s.env, m0, m1],
+            );
+            if let Ok(Ok(id)) = result {
+                escrows.push(ConservationEscrow {
+                    id,
+                    token: s.token.address.clone(),
+                    stream: false,
+                    deposits: 0,
+                    refunds: 0,
+                    pending_amendment: None,
+                });
+                owners.push(client_index);
+                assert_conservation_state(&s, &token2, &escrows, SEED, step);
+            }
+            assert_open_escrow_counts(&s, &clients, &escrows, &owners);
+            continue;
+        }
+
+        let escrow_index = (raw.1 as usize) % escrows.len();
+        let id = escrows[escrow_index].id;
+        let before = s.escrow.get_contract(&id);
+        let index = (raw.2 % 2) as u32;
+
+        let (succeeded, deposit_delta) = match kind {
+            1 => {
+                let amount = U * (1 + (raw.2 as i128 % 150));
+                let result = s.escrow.try_deposit_funds(&id, &amount);
+                let ok = result_ok(&result);
+                (ok, if ok { amount } else { 0 })
+            }
+            2 => {
+                let result = s.escrow.try_release_milestone(&id, &index);
+                (result_ok(&result), 0)
+            }
+            3 => {
+                let amount = U * (1 + (raw.3 as i128 % 120));
+                let result = s.escrow.try_release_partial(&id, &index, &amount);
+                (result_ok(&result), 0)
+            }
+            4 => {
+                let result = s.escrow.try_submit_milestone(&id, &index);
+                (result_ok(&result), 0)
+            }
+            5 => {
+                let now = s.env.ledger().timestamp();
+                s.env
+                    .ledger()
+                    .set_timestamp(now + DEFAULT_REVIEW_WINDOW_SECS + 1);
+                let result = s.escrow.try_claim_milestone(&id, &index);
+                (result_ok(&result), 0)
+            }
+            6 => {
+                if before.status == ContractStatus::Created && before.funded_amount == 0 {
+                    let now = s.env.ledger().timestamp();
+                    let d0 = now + 10_000 + raw.2 as u64 % 1_000;
+                    let d1 = d0 + 1_000 + raw.3 as u64 % 1_000;
+                    let result = s
+                        .escrow
+                        .try_set_milestone_due(&id, &vec![&s.env, d0, d1]);
+                    (result_ok(&result), 0)
+                } else {
+                    (false, 0)
+                }
+            }
+            7 => {
+                let result = s.escrow.try_accept_milestone_due(&id);
+                (result_ok(&result), 0)
+            }
+            8 => {
+                // Move past any agreed due date before reclaiming.
+                let now = s.env.ledger().timestamp();
+                s.env.ledger().set_timestamp(now + 5_000_000);
+                let result = s.escrow.try_reclaim_overdue(&id, &index);
+                (result_ok(&result), 0)
+            }
+            9 => {
+                let caller = if raw.2 % 2 == 0 {
+                    clients[owners[escrow_index]].clone()
+                } else {
+                    s.freelancer.clone()
+                };
+                let bond = dispute_bond(before.total_amount);
+                if bond > 0 {
+                    StellarAssetClient::new(&s.env, &before.token).mint(&caller, &bond);
+                }
+                let result = s.escrow.try_open_dispute(&id, &caller);
+                (result_ok(&result), 0)
+            }
+            10 => {
+                let bps = raw.2 as u32 % 10_001;
+                let bond_to_opener = raw.3 % 2 == 0;
+                let result = s
+                    .escrow
+                    .try_resolve_dispute(&s.admin, &id, &bps, &bond_to_opener);
+                (result_ok(&result), 0)
+            }
+            11 => {
+                let now = s.env.ledger().timestamp();
+                s.env
+                    .ledger()
+                    .set_timestamp(now + DISPUTE_TIMEOUT_SECS + 1);
+                let result = s.escrow.try_resolve_expired_dispute(&id);
+                (result_ok(&result), 0)
+            }
+            12 => {
+                let result = if before.status == ContractStatus::Funded {
+                    let requested = s.escrow.try_request_cancel(&id);
+                    if let Ok(Ok(())) = requested {
+                        let now = s.env.ledger().timestamp();
+                        s.env
+                            .ledger()
+                            .set_timestamp(now + CANCEL_NOTICE_SECS + 1);
+                    }
+                    s.escrow.try_cancel_contract(&id)
+                } else {
+                    s.escrow.try_cancel_contract(&id)
+                };
+                (result_ok(&result), 0)
+            }
+            13 => {
+                let result = s.escrow.try_resign(&id);
+                (result_ok(&result), 0)
+            }
+            14 => {
+                let amount = U * (1 + (raw.2 as i128 % 10));
+                let result = s
+                    .escrow
+                    .try_propose_change_order(&id, &vec![&s.env, amount]);
+                (result_ok(&result), 0)
+            }
+            15 => {
+                let result = s.escrow.try_accept_change_order(&id);
+                (result_ok(&result), 0)
+            }
+            16 => {
+                let hash = BytesN::from_array(&s.env, &[raw.3 as u8; 32]);
+                let caller = if raw.2 % 2 == 0 {
+                    clients[owners[escrow_index]].clone()
+                } else {
+                    s.freelancer.clone()
+                };
+                let result = s.escrow.try_submit_evidence(&id, &caller, &hash);
+                (result_ok(&result), 0)
+            }
+            _ => unreachable!(),
+        };
+
+        finish_conservation_call(
+            &s,
+            &token2,
+            &mut escrows,
+            escrow_index,
+            before,
+            succeeded,
+            deposit_delta,
+            SEED,
+            step,
+        );
+        // Conservation already runs `check_invariants` and `assert_invariants`
+        // on every escrow; also verify the open-escrow counts per client.
+        assert_open_escrow_counts(&s, &clients, &escrows, &owners);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 8,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn proptest_escrow_lifecycle(
+        n_clients in 2usize..=3,
+        ops in prop::collection::vec(
+            (0u8..17, any::<u8>(), any::<u16>(), any::<u16>()),
+            1..=24
+        ),
+    ) {
+        run_proptest_escrow_lifecycle(n_clients, &ops);
     }
 }
 
