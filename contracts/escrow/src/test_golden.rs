@@ -151,6 +151,7 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::Team(_)
         | DataKey::ClientReputation(_)
         | DataKey::ClientRated(_)
+        | DataKey::ClientRating(_)
         | DataKey::Sequential(_)
         | DataKey::WeightedRep(_)
         | DataKey::RatingWeight(_)
@@ -160,6 +161,7 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::Funders(_)
         | DataKey::FundBy(_)
         | DataKey::ChangeOrder(_)
+        | DataKey::ChangeOrderDue(_)
         | DataKey::MilestonePaid(_, _)
         | DataKey::Terms(_)
         | DataKey::MilestoneSpecs(_)
@@ -169,9 +171,12 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::PendingUpgrade
         | DataKey::ContractV(_)
         | DataKey::Submitted(_, _)
+        | DataKey::CancelRequestedAt(_)
         | DataKey::ReviewWindow(_)
         | DataKey::PendingAdmin
         | DataKey::PausedAt
+        | DataKey::AccumulatedPausedSecs
+        | DataKey::UnpausedAt
         | DataKey::Resigned(_)
         | DataKey::Settlement(_)
         | DataKey::PauseFlags
@@ -185,6 +190,8 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::Stream(_)
         | DataKey::Amendment(_)
         | DataKey::AmendNonce(_)
+        | DataKey::AcceptanceRequired(_)
+        | DataKey::Accepted(_)
         | DataKey::PendingFeeChange
         | DataKey::DisputeOpenedAt(_)
         | DataKey::MilestoneDue(_)
@@ -193,7 +200,23 @@ fn assert_datakey_exhaustive(key: &DataKey) {
         | DataKey::AllowlistEnabled
         | DataKey::OpenCount(_)
         | DataKey::MaxOpenEscrows
-        | DataKey::Evidence(_) => {}
+        | DataKey::Evidence(_)
+        | DataKey::PendingPanel
+        | DataKey::StreamCliff(_)
+        | DataKey::Claimable(_, _)
+        | DataKey::Resignations(_)
+        | DataKey::MilestoneDueAck(_)
+        | DataKey::OpenCountBackfill(_)
+        | DataKey::Arbiter(_)
+        | DataKey::PendingArbiter(_)
+        | DataKey::MilestoneDispute(_, _)
+        | DataKey::Approvers(_)
+        | DataKey::ApprovalThreshold(_)
+        | DataKey::Approvals(_, _)
+        | DataKey::PartyChange(_)
+        | DataKey::StreamExtension(_)
+        | DataKey::StreamBaseline(_)
+        | DataKey::DisputeReason(_) => {}
     }
 }
 
@@ -206,6 +229,7 @@ fn golden_datakey_xdr_vectors() {
     let env = Env::default();
     let acc = Address::from_str(&env, GOLDEN_CLIENT_STR);
     let con = Address::from_str(&env, GOLDEN_FREELANCER_STR);
+    let token = Address::from_str(&env, GOLDEN_TOKEN_STR);
 
     let vectors: std::vec::Vec<(&str, DataKey, &str)> = std::vec![
         ("DataKey::Admin", DataKey::Admin, "AAAAEAAAAAEAAAABAAAADwAAAAVBZG1pbgAAAA=="),
@@ -260,6 +284,38 @@ fn golden_datakey_xdr_vectors() {
         ("DataKey::Stream", DataKey::Stream(1), "AAAAEAAAAAEAAAACAAAADwAAAAZTdHJlYW0AAAAAAAUAAAAAAAAAAQ=="),
         ("DataKey::Amendment", DataKey::Amendment(1), "AAAAEAAAAAEAAAACAAAADwAAAAlBbWVuZG1lbnQAAAAAAAAFAAAAAAAAAAE="),
         ("DataKey::AmendNonce", DataKey::AmendNonce(1), "AAAAEAAAAAEAAAACAAAADwAAAApBbWVuZE5vbmNlAAAAAAAFAAAAAAAAAAE="),
+        ("DataKey::ClientRating", DataKey::ClientRating(1), "AAAAEAAAAAEAAAACAAAADwAAAAxDbGllbnRSYXRpbmcAAAAFAAAAAAAAAAE="),
+        ("DataKey::ChangeOrderDue", DataKey::ChangeOrderDue(1), "AAAAEAAAAAEAAAACAAAADwAAAA5DaGFuZ2VPcmRlckR1ZQAAAAAABQAAAAAAAAAB"),
+        ("DataKey::CancelRequestedAt", DataKey::CancelRequestedAt(1), "AAAAEAAAAAEAAAACAAAADwAAABFDYW5jZWxSZXF1ZXN0ZWRBdAAAAAAAAAUAAAAAAAAAAQ=="),
+        ("DataKey::AccumulatedPausedSecs", DataKey::AccumulatedPausedSecs, "AAAAEAAAAAEAAAABAAAADwAAABVBY2N1bXVsYXRlZFBhdXNlZFNlY3MAAAA="),
+        ("DataKey::UnpausedAt", DataKey::UnpausedAt, "AAAAEAAAAAEAAAABAAAADwAAAApVbnBhdXNlZEF0AAA="),
+        ("DataKey::AcceptanceRequired", DataKey::AcceptanceRequired(1), "AAAAEAAAAAEAAAACAAAADwAAABJBY2NlcHRhbmNlUmVxdWlyZWQAAAAAAAUAAAAAAAAAAQ=="),
+        ("DataKey::Accepted", DataKey::Accepted(1), "AAAAEAAAAAEAAAACAAAADwAAAAhBY2NlcHRlZAAAAAUAAAAAAAAAAQ=="),
+        ("DataKey::PendingFeeChange", DataKey::PendingFeeChange, "AAAAEAAAAAEAAAABAAAADwAAABBQZW5kaW5nRmVlQ2hhbmdl"),
+        ("DataKey::DisputeOpenedAt", DataKey::DisputeOpenedAt(1), "AAAAEAAAAAEAAAACAAAADwAAAA9EaXNwdXRlT3BlbmVkQXQAAAAABQAAAAAAAAAB"),
+        ("DataKey::MilestoneDue", DataKey::MilestoneDue(1), "AAAAEAAAAAEAAAACAAAADwAAAAxNaWxlc3RvbmVEdWUAAAAFAAAAAAAAAAE="),
+        ("DataKey::MilestoneReclaimed", DataKey::MilestoneReclaimed(1, 0), "AAAAEAAAAAEAAAADAAAADwAAABJNaWxlc3RvbmVSZWNsYWltZWQAAAAAAAUAAAAAAAAAAQAAAAMAAAAA"),
+        ("DataKey::AllowedToken", DataKey::AllowedToken(token.clone()), "AAAAEAAAAAEAAAACAAAADwAAAAxBbGxvd2VkVG9rZW4AAAASAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"),
+        ("DataKey::AllowlistEnabled", DataKey::AllowlistEnabled, "AAAAEAAAAAEAAAABAAAADwAAABBBbGxvd2xpc3RFbmFibGVk"),
+        ("DataKey::OpenCount", DataKey::OpenCount(acc.clone()), "AAAAEAAAAAEAAAACAAAADwAAAAlPcGVuQ291bnQAAAAAAAASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="),
+        ("DataKey::MaxOpenEscrows", DataKey::MaxOpenEscrows, "AAAAEAAAAAEAAAABAAAADwAAAA5NYXhPcGVuRXNjcm93cwAA"),
+        ("DataKey::Evidence", DataKey::Evidence(1), "AAAAEAAAAAEAAAACAAAADwAAAAhFdmlkZW5jZQAAAAUAAAAAAAAAAQ=="),
+        ("DataKey::PendingPanel", DataKey::PendingPanel, "AAAAEAAAAAEAAAABAAAADwAAAAxQZW5kaW5nUGFuZWw="),
+        ("DataKey::StreamCliff", DataKey::StreamCliff(1), "AAAAEAAAAAEAAAACAAAADwAAAAtTdHJlYW1DbGlmZgAAAAAFAAAAAAAAAAE="),
+        ("DataKey::Claimable", DataKey::Claimable(acc.clone(), token.clone()), "AAAAEAAAAAEAAAADAAAADwAAAAlDbGFpbWFibGUAAAAAAAASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="),
+        ("DataKey::Resignations", DataKey::Resignations(con.clone()), "AAAAEAAAAAEAAAACAAAADwAAAAxSZXNpZ25hdGlvbnMAAAASAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        ("DataKey::MilestoneDueAck", DataKey::MilestoneDueAck(1), "AAAAEAAAAAEAAAACAAAADwAAAA9NaWxlc3RvbmVEdWVBY2sAAAAABQAAAAAAAAAB"),
+        ("DataKey::OpenCountBackfill", DataKey::OpenCountBackfill(acc.clone()), "AAAAEAAAAAEAAAACAAAADwAAABFPcGVuQ291bnRCYWNrZmlsbAAAAAAAABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        ("DataKey::Arbiter", DataKey::Arbiter(1), "AAAAEAAAAAEAAAACAAAADwAAAAdBcmJpdGVyAAAAAAUAAAAAAAAAAQ=="),
+        ("DataKey::PendingArbiter", DataKey::PendingArbiter(1), "AAAAEAAAAAEAAAACAAAADwAAAA5QZW5kaW5nQXJiaXRlcgAAAAAABQAAAAAAAAAB"),
+        ("DataKey::MilestoneDispute", DataKey::MilestoneDispute(1, 0), "AAAAEAAAAAEAAAADAAAADwAAABBNaWxlc3RvbmVEaXNwdXRlAAAABQAAAAAAAAABAAAAAwAAAAA="),
+        ("DataKey::Approvers", DataKey::Approvers(1), "AAAAEAAAAAEAAAACAAAADwAAAAlBcHByb3ZlcnMAAAAAAAAFAAAAAAAAAAE="),
+        ("DataKey::ApprovalThreshold", DataKey::ApprovalThreshold(1), "AAAAEAAAAAEAAAACAAAADwAAABFBcHByb3ZhbFRocmVzaG9sZAAAAAAAAAUAAAAAAAAAAQ=="),
+        ("DataKey::Approvals", DataKey::Approvals(1, 0), "AAAAEAAAAAEAAAADAAAADwAAAAlBcHByb3ZhbHMAAAAAAAAFAAAAAAAAAAEAAAADAAAAAA=="),
+        ("DataKey::PartyChange", DataKey::PartyChange(1), "AAAAEAAAAAEAAAACAAAADwAAAAtQYXJ0eUNoYW5nZQAAAAAFAAAAAAAAAAE="),
+        ("DataKey::StreamExtension", DataKey::StreamExtension(1), "AAAAEAAAAAEAAAACAAAADwAAAA9TdHJlYW1FeHRlbnNpb24AAAAABQAAAAAAAAAB"),
+        ("DataKey::StreamBaseline", DataKey::StreamBaseline(1), "AAAAEAAAAAEAAAACAAAADwAAAA5TdHJlYW1CYXNlbGluZQAAAAAABQAAAAAAAAAB"),
+        ("DataKey::DisputeReason", DataKey::DisputeReason(1), "AAAAEAAAAAEAAAACAAAADwAAAA1EaXNwdXRlUmVhc29uAAAAAAAABQAAAAAAAAAB"),
     ];
 
     for (name, key, expected) in vectors {
@@ -442,6 +498,17 @@ fn golden_storage_types_xdr_vectors() {
         "AAAAEQAAAAEAAAAEAAAADwAAAApmcmVlbGFuY2VyAAAAAAASAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAAlpc3N1ZWRfYXQAAAAAAAAFAAAAAGVT8QAAAAAPAAAABnJhdGluZwAAAAAAAwAAAAUAAAAPAAAABnZvaWRlZAAAAAAAAAAAAAA=",
     );
 
+    assert_golden_xdr(
+        &env,
+        "EvidenceEvent",
+        EvidenceEvent {
+            submitter: client.clone(),
+            evidence_hash: BytesN::from_array(&env, &[0x11; 32]),
+            submitted_at: 1_700_000_000,
+        },
+        "AAAAEQAAAAEAAAADAAAADwAAAA1ldmlkZW5jZV9oYXNoAAAAAAAADQAAACAREREREREREREREREREREREREREREREREREREREREREQAAAA8AAAAMc3VibWl0dGVkX2F0AAAABQAAAABlU/EAAAAADwAAAAlzdWJtaXR0ZXIAAAAAAAASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+    );
+
     for (name, status, expected) in [
         ("ContractStatus::Created", ContractStatus::Created, "AAAAEAAAAAEAAAABAAAADwAAAAdDcmVhdGVkAA=="),
         ("ContractStatus::Funded", ContractStatus::Funded, "AAAAEAAAAAEAAAABAAAADwAAAAZGdW5kZWQAAA=="),
@@ -506,4 +573,3 @@ fn deployment_metadata_readme_matches_testnet_json() {
         "README.md is stale: explorer URL `{explorer}` from deployments/testnet.json not found in README.md"
     );
 }
-
